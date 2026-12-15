@@ -1,0 +1,32 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build plugin zip
+        run: python build.py
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/hanime-*.zip \
+            --title "$GITHUB_REF_NAME" \
+            --notes "个人维护、编译的 Hanime 插件，仅适配个人维护的 link-downloader 插件版主分支（Host Plugin API 1，上游基线 v2.8.1）。不兼容原作者上游版本或无插件 linux-port 分支。安装和兼容性说明见仓库 README。"
