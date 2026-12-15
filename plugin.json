@@ -1,0 +1,13 @@
+{
+  "id": "hanime",
+  "name": "Hanime",
+  "version": "0.1.0",
+  "api_version": 1,
+  "entry": "hanime_plugin:register",
+  "min_host_version": "2.8.1",
+  "description": "浏览、搜索、解析与下载 Hanime1（hanime1.me）视频，支持外部播放和宿主原生下载队列。",
+  "author": "AndyYang12345",
+  "license": "GPL-3.0",
+  "homepage": "",
+  "adult": true
+}
