@@ -1,6 +1,6 @@
 # Hanime 插件包设计（get-hanime → link-downloader 插件宿主）
 
-状态：v0.1.0 已按本设计实现并通过离线与宿主集成测试。宿主基线已同步到上游 v2.8.1（H0 完成），插件宿主 API v1 已在 `link-downloader` 的 `feat/plugin` 分支落地。
+状态：v0.1.0 已按本设计实现并通过离线与宿主集成测试。宿主基线已同步到上游 v2.8.1（H0 完成），插件宿主 API v1 已在 `link-downloader` 的 `main` 分支落地（`linux-port` 为无插件 Linux 功能复刻分支，`upstream-main` 为上游支线）。
 前置依赖是 [插件宿主设计](</home/harekasa/link-downloader/docs/plugin-system-design.md>)。  
 日期：2026-12-15  
 目标：独立仓库中的 Hanime 插件包；**不内置于 link-downloader，不随 Linux 版本发布**。

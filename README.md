@@ -2,11 +2,11 @@
 
 把 get-hanime 的 Hanime 浏览、解析与外部观看能力做成 link-downloader 的可选插件，下载和界面由宿主的原生能力完成。
 
-状态（2026-12-15）：**v0.1.0 已实现并打包**。纯解析、HTTP 客户端与加密会话、yt-dlp 提取器、PySide6 浏览界面（首页/搜索/详情/站点验证引导）、zip 打包脚本以及与 `link-downloader` 宿主（`feat/plugin`）的完整安装/启用/解析/禁用集成测试均已通过。
+状态（2026-12-15）：**v0.1.0 已实现并打包**。纯解析、HTTP 客户端与加密会话、yt-dlp 提取器、PySide6 浏览界面（首页/搜索/详情/站点验证引导）、zip 打包脚本以及与 `link-downloader` 宿主（`main` 分支）的完整安装/启用/解析/禁用集成测试均已通过。
 
 ## 仓库关系
 
-- 宿主：`link-downloader`（上游基线 `main`，Linux 移植基线 `linux-port`，插件宿主开发分支 `feat/plugin`）。
+- 宿主：`link-downloader`（`main` = 插件版开发主线，`linux-port` = 无插件 Linux 功能复刻分支，`upstream-main` = 原作者上游主线支线）。
 - 本仓库：只放插件包代码、插件清单、vendored 依赖、打包脚本和自身文档；**不进入宿主的 Linux 发布包**。
 - 原 `get-hanime` 仓库保留为原 TUI/爬虫项目；移植到本插件的解析逻辑保留 MIT 署名。
 
