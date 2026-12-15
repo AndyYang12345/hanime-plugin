@@ -5,11 +5,22 @@
 
 把 Hanime1（[hanime1.me](https://hanime1.me)）的浏览、搜索、解析、外部观看和下载接入 [link-downloader](https://github.com/AndyYang12345/link-downloader) 的**个人插件版**。插件自带解析和浏览器验证逻辑，下载、结果卡片、下载队列、断点续传和历史记录由宿主原生能力完成。
 
+本插件的站点解析和浏览逻辑基于我个人的 [hanime1.me Scraper 项目](https://github.com/AndyYang12345/hanime-cli)（仓库 `hanime-cli`，MIT License）。
+
 > **个人编译版本说明**
 >
-> 本仓库是我个人维护、编译和发布的第三方插件，**不是** link-downloader 原作者、get-hanime 作者或 Hanime1 官方发布的版本。
+> 本仓库是我个人维护、编译和发布的第三方插件，**不是** link-downloader 原作者或 Hanime1 官方发布的版本。
 >
 > **目前只适配我个人维护的 link-downloader 插件版**（本 fork 的 `main` 分支，Host Plugin API v1，上游基线 v2.8.1）。不保证适配原作者上游版本，也不适配无插件的 `linux-port` 分支。请勿把它装到其他版本上并期待兼容。
+
+## 原项目来源
+
+本插件的站点解析、浏览数据结构和部分页面行为来自我个人的 **hanime1.me Scraper** 项目：
+
+- 仓库：[AndyYang12345/hanime-cli](https://github.com/AndyYang12345/hanime-cli)（本地参考目录名 `get-hanime`）
+- 许可：MIT License，Copyright (c) 2026
+
+原项目是一个独立的 Python 爬虫 / CLI / Textual / Kitty TUI 工具。本插件在其解析与浏览逻辑的基础上重写为 link-downloader 的插件包，并接入宿主的验证窗口、原生下载、侧栏页面和打包流程；两个项目相互独立。
 
 ## 兼容性与依赖
 
@@ -83,7 +94,7 @@ hanime-plugin/
 ├── tests/                      # 离线单元测试、UI 测试、宿主集成测试
 ├── docs/                       # 设计与可行性记录
 ├── LICENSE                     # GPL-3.0
-└── NOTICE.md                   # 第三方与 get-hanime 署名
+└── NOTICE.md                   # 第三方与原项目署名
 ```
 
 测试不需要外网，使用合成 HTML 和假的 HTTP/浏览器。把 `hanime-plugin` 和 `link-downloader` 放在同一级目录，然后用宿主的虚拟环境运行：
@@ -108,7 +119,7 @@ cd hanime-plugin
 
 ## 许可与署名
 
-本插件采用 [GPL-3.0](LICENSE)。解析与浏览逻辑部分移植自 **get-hanime**（原项目 MIT License，Copyright (c) 2026）；宿主接口、验证窗口与下载流程使用 **link-downloader** 插件宿主 API。随包的 beautifulsoup4、soupsieve、typing_extensions 保留各自许可证，详见 [NOTICE.md](NOTICE.md) 和 `vendor/LICENSES/`。
+本插件采用 [GPL-3.0](LICENSE)。解析与浏览逻辑基于我的 **hanime1.me Scraper** 项目（[hanime-cli](https://github.com/AndyYang12345/hanime-cli)，MIT License，Copyright (c) 2026）；宿主接口、验证窗口与下载流程使用 **link-downloader** 插件宿主 API。随包的 beautifulsoup4、soupsieve、typing_extensions 保留各自许可证，详见 [NOTICE.md](NOTICE.md) 和 `vendor/LICENSES/`。
 
 本项目的原版应用版权归原作者 **MoyerZhang-Claude** 所有；本仓库仅包含独立插件代码、打包脚本和文档。
 
@@ -117,4 +128,4 @@ cd hanime-plugin
 - 本仓库：[AndyYang12345/hanime-plugin](https://github.com/AndyYang12345/hanime-plugin)
 - 适配宿主：[AndyYang12345/link-downloader](https://github.com/AndyYang12345/link-downloader)（`main` 插件版）
 - 原版项目：[MoyerZhang-Claude/link-downloader](https://github.com/MoyerZhang-Claude/link-downloader)
-- 原 get-hanime 项目：[AndyYang12345/hanime-cli](https://github.com/AndyYang12345/hanime-cli)
+- 原项目（hanime1.me Scraper）：[AndyYang12345/hanime-cli](https://github.com/AndyYang12345/hanime-cli)

@@ -27,6 +27,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/hanime-*.zip \
-            --title "$GITHUB_REF_NAME" \
-            --notes "个人维护、编译的 Hanime 插件，仅适配个人维护的 link-downloader 插件版主分支（Host Plugin API 1，上游基线 v2.8.1）。不兼容原作者上游版本或无插件 linux-port 分支。安装和兼容性说明见仓库 README。"
+          notes=$(cat <<'EOF'
+          个人维护、编译的 Hanime 插件。
+
+          - 站点解析与浏览逻辑基于作者的 **hanime1.me Scraper** 项目（[hanime-cli](https://github.com/AndyYang12345/hanime-cli)，MIT License）。
+          - 仅适配个人维护的 link-downloader 插件版主分支（Host Plugin API 1，上游基线 v2.8.1）。
+          - 不兼容原作者上游版本或无插件 linux-port 分支。
+          - 安装和兼容性说明见仓库 README。
+          EOF
+          )
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/hanime-*.zip --clobber
+            gh release edit "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "$notes"
+          else
+            gh release create "$GITHUB_REF_NAME" dist/hanime-*.zip \
+              --title "$GITHUB_REF_NAME" \
+              --notes "$notes"
+          fi
