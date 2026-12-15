@@ -2,7 +2,7 @@
 
 把 get-hanime 的 Hanime 浏览、解析与外部观看能力做成 link-downloader 的可选插件，下载和界面由宿主的原生能力完成。
 
-状态（2026-12-15）：可行性验证已通过；插件宿主 API 正在宿主仓库 `link-downloader` 的 `feat/plugin` 分支实现，本仓库暂存设计、可行性记录和后续插件源码。
+状态（2026-12-15）：可行性验证已通过；宿主插件基础设施（运行时、GUI 接入、设置页、网站验证/Cookie 捕获）已在宿主仓库 `link-downloader` 的 `feat/plugin` 分支实现。本仓库的 Hanime 插件代码尚未开始。完整交接、宿主 API 和测试记录见 [HANDOFF.md](</home/harekasa/link-downloader/HANDOFF.md>)。
 
 ## 仓库关系
 
