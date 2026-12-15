@@ -3,6 +3,8 @@
 [![release](https://img.shields.io/github/v/release/AndyYang12345/hanime-plugin?label=release)](https://github.com/AndyYang12345/hanime-plugin/releases)
 [![license](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 
+> **🔞 18+ 警告**：本项目涉及成人内容，未满 18 岁请勿下载、安装或使用。请遵守所在地区法律法规和目标网站规则。本项目仅供个人技术研究、学习交流，与 `hanime1.me` 及其关联方没有任何隶属、合作或授权关系。
+
 把 Hanime1（[hanime1.me](https://hanime1.me)）的浏览、搜索、解析、外部观看和下载接入 [link-downloader](https://github.com/AndyYang12345/link-downloader) 的**个人插件版**。插件自带解析和浏览器验证逻辑，下载、结果卡片、下载队列、断点续传和历史记录由宿主原生能力完成。
 
 本插件的站点解析和浏览逻辑基于我个人的 [hanime1.me Scraper 项目](https://github.com/AndyYang12345/hanime-cli)（仓库 `hanime-cli`，MIT License）。
@@ -21,6 +23,41 @@
 - 许可：MIT License，Copyright (c) 2026
 
 原项目是一个独立的 Python 爬虫 / CLI / Textual / Kitty TUI 工具。本插件在其解析与浏览逻辑的基础上重写为 link-downloader 的插件包，并接入宿主的验证窗口、原生下载、侧栏页面和打包流程；两个项目相互独立。
+
+## 免责声明与使用限制
+
+本插件是个人开发的技术参考实现，仅用于技术研究、学习和交流，不提供任何内容服务或商业化服务，也不是 link-downloader 原作者的官方发行版。本项目不建议在公开平台宣传、搬运或引流。
+
+### 数据来源
+
+- 仅通过用户本机发起的常规网络请求，访问目标网站公开显示的页面和媒体地址；
+- 不访问原站后端数据库，不调用未公开接口，不进行注入攻击、绕过授权或访问控制，也不获取非公开的用户隐私数据；
+- Cloudflare 等人机验证由用户在普通浏览器窗口中手动完成；本插件不包含自动绕过或破解机制；
+- 会话 Cookie 仅保存在用户本机，由用户自行管理和清除。
+
+### 使用限制
+
+- 本项目涉及成人内容（R18）；使用者应确认已满 18 岁，并自行遵守所在地区法律法规、监管要求和目标网站规则；
+- 仅用于技术研究、学习和个人使用，不提供商业化服务，不得用于任何非法用途；
+- 不得利用本项目传播违法信息、侵犯他人著作权、隐私权或其他合法权益，也不得规避网站访问控制、付费机制或版权保护；
+- 本项目只作为技术参考，不构成对原站服务的替代，也不代表原站的观点或政策。
+
+### 版权归属与原站内容边界
+
+- 原站的视频、图片、文字、页面内容及其相关知识产权归 `https://hanime1.me/` 或原始制作、发行方所有；本插件不提供、不拥有、不主张任何内容权利；
+- 本仓库只包含插件源码、打包脚本、离线测试（使用合成 HTML）、项目文档、CI 配置和第三方依赖，不包含原站视频、图片、文字页面、账号凭据或私有接口数据；
+- 本插件没有独立的内容服务器、镜像站或内容分发网络；页面和缩略图请求由用户本机发起，用户通过宿主主动下载的文件只保存在用户自己的设备上，本插件不负责其后续传播；
+- 界面和文档中的站点名称、链接只用于说明技术对象和操作步骤，不代表授权、合作、认可或站方背书。
+
+### 责任豁免
+
+- 本插件按“现状”提供，不保证可用性、完整性、准确性和实时性；站点改版、接口变化或验证机制更新可能导致不可用；
+- 使用或无法使用本插件产生的一切后果由使用者自行承担，本插件及其维护者不承担任何直接或间接责任；
+- 建议通过原站官方渠道支持内容创作者和网站运营者。
+
+如原站、权利人或其他相关方认为本项目行为不当，请通过 [GitHub Issues](https://github.com/AndyYang12345/hanime-plugin/issues) 联系维护者；核实后将调整、限制或移除相关功能。
+
+（免责声明的结构与措辞参考了 [Han1meViewer](https://github.com/AndyYang12345/Han1meViewer) 项目的声明。）
 
 ## 兼容性与依赖
 
@@ -121,7 +158,7 @@ cd hanime-plugin
 
 本插件采用 [GPL-3.0](LICENSE)。解析与浏览逻辑基于我的 **hanime1.me Scraper** 项目（[hanime-cli](https://github.com/AndyYang12345/hanime-cli)，MIT License，Copyright (c) 2026）；宿主接口、验证窗口与下载流程使用 **link-downloader** 插件宿主 API。随包的 beautifulsoup4、soupsieve、typing_extensions 保留各自许可证，详见 [NOTICE.md](NOTICE.md) 和 `vendor/LICENSES/`。
 
-本项目的原版应用版权归原作者 **MoyerZhang-Claude** 所有；本仓库仅包含独立插件代码、打包脚本和文档。
+本项目的原版应用版权归原作者 **MoyerZhang-Claude** 所有；本仓库仅包含独立插件代码、打包脚本、离线测试、文档和第三方依赖，不包含原站内容或登录凭据。
 
 ## 相关链接
 
