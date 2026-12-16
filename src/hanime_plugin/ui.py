@@ -175,12 +175,14 @@ class HanimePage(QWidget):
                 background: {bg};
                 color: {text};
             }}
-            QFrame#hanimeTopBar, QFrame#hanimeBatchBar {{
+            QFrame#hanimeTopBar {{
                 background: {surface};
                 border-bottom: 1px solid {border};
             }}
             QFrame#hanimeBatchBar {{
-                background: {subtle};
+                background: {surface};
+                border: 1px solid {border_strong};
+                border-radius: 12px;
             }}
             QScrollArea#hanimeScroll {{
                 background: {bg};
@@ -420,11 +422,15 @@ class HanimePage(QWidget):
 
         root.addWidget(top)
 
-        # 批量操作条（框选或进入批量选择时显示）
-        self._batch_bar = QFrame()
+        # 主内容栈（占据顶栏下方全部空间，批量操作条悬浮在底部不挤占布局）
+        self._stack = QStackedWidget()
+        root.addWidget(self._stack, 1)
+
+        # 悬浮底部批量操作条（不放进 root 布局，显示/隐藏不会导致页面上下跳动或框选震荡）
+        self._batch_bar = QFrame(self)
         self._batch_bar.setObjectName('hanimeBatchBar')
         bl = QHBoxLayout(self._batch_bar)
-        bl.setContentsMargins(18, 8, 18, 8)
+        bl.setContentsMargins(16, 8, 16, 8)
         bl.setSpacing(8)
 
         self._batch_label = QLabel('已选 0 个视频')
@@ -477,11 +483,6 @@ class HanimePage(QWidget):
         bl.addWidget(clear_sel_btn)
 
         self._batch_bar.hide()
-        root.addWidget(self._batch_bar)
-
-        # 主内容栈
-        self._stack = QStackedWidget()
-        root.addWidget(self._stack, 1)
 
         self._adult_view = self._build_adult_view()
         self._loading_view = self._build_loading_view()
@@ -494,7 +495,7 @@ class HanimePage(QWidget):
         self._scroll_content = QWidget()
         self._scroll_content.setObjectName('hanimeContent')
         self._scroll_layout = QVBoxLayout(self._scroll_content)
-        self._scroll_layout.setContentsMargins(24, 20, 24, 28)
+        self._scroll_layout.setContentsMargins(24, 20, 24, 84)
         self._scroll_layout.setSpacing(18)
         self._scroll.setWidget(self._scroll_content)
 
@@ -658,12 +659,37 @@ class HanimePage(QWidget):
         else:
             self.open_home(push=True)
 
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._position_batch_bar()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._position_batch_bar()
+
+    def _position_batch_bar(self) -> None:
+        if not hasattr(self, '_batch_bar') or not _widget_alive(self._batch_bar):
+            return
+        margin_x = 20
+        margin_bottom = 14
+        w = max(320, self.width() - margin_x * 2)
+        h = max(50, self._batch_bar.sizeHint().height())
+        x = max(8, (self.width() - w) // 2)
+        y = max(8, self.height() - h - margin_bottom)
+        self._batch_bar.setGeometry(x, y, w, h)
+        if self._batch_bar.isVisible():
+            self._batch_bar.raise_()
+
     # ------------------------------------------------------------ 批量选择与操作
 
     def _on_selection_changed(self) -> None:
         count = self._selector.selected_count()
         show = count > 0 or self._selector.selection_mode()
-        self._batch_bar.setVisible(show and self._current_route.kind in ('home', 'search', 'watchlist', 'history'))
+        visible = show and self._current_route.kind in ('home', 'search', 'watchlist', 'history')
+        self._batch_bar.setVisible(visible)
+        if visible:
+            self._position_batch_bar()
+            self._batch_bar.raise_()
         if count > 0:
             self._batch_label.setText(f'已选中 {count} 个视频')
         else:

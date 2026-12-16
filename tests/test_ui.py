@@ -282,9 +282,10 @@ class HanimeUiTests(unittest.TestCase):
         self.app.processEvents()
 
         cards = page._selector.cards()
+        scroll_geom_before = page._scroll.geometry()
         c0_rect = page._selector._card_rect_in_container(cards[0])
         c1_rect = page._selector._card_rect_in_container(cards[1])
-        start_pt = c0_rect.topLeft() - c0_rect.topLeft() + c0_rect.topLeft()
+        start_pt = c0_rect.topLeft()
         end_pt = c1_rect.bottomRight()
 
         # 模拟真实鼠标左键拖拽框选两张卡片
@@ -297,6 +298,12 @@ class HanimeUiTests(unittest.TestCase):
 
         QApplication.sendEvent(container, press)
         QApplication.sendEvent(container, move)
+        self.app.processEvents()
+        # 悬浮批量条出现时滚动区和卡片位置不得发生任何偏移（防止框选来回震荡）
+        self.assertTrue(page._batch_bar.isVisible())
+        self.assertEqual(page._scroll.geometry(), scroll_geom_before)
+        self.assertEqual(page._selector._card_rect_in_container(cards[0]), c0_rect)
+
         QApplication.sendEvent(container, release)
         self.app.processEvents()
 
