@@ -63,6 +63,14 @@ class HanimeIE(InfoExtractor):
             'age_limit': 18,
             'formats': formats,
         }
+        # 若用户启用了独立下载目录（默认开启，存放在 <下载目录>/hanime），直接粘贴链接也自动生效
+        try:
+            prefs = self._client.context.storage.load_json('prefs.json', {}) or {}
+        except Exception:  # noqa: BLE001
+            prefs = {}
+        if prefs.get('separate_download_dir', True):
+            sub = str(prefs.get('download_subfolder') or 'hanime').strip() or 'hanime'
+            info['vd_subfolder'] = sub
         if detail.poster:
             info['thumbnail'] = detail.poster
         if detail.author:

@@ -70,18 +70,21 @@ class FakeUiService:
 
 
 class FakeTaskService:
-    def __init__(self) -> None:
-        self.added: list[tuple[str, int | None, bool]] = []
-        self.batch_calls: list[tuple[list[str], int | None, bool]] = []
+    def __init__(self, download_dir: str = '/tmp/fake-dl') -> None:
+        self.download_dir = download_dir
+        self.added: list[tuple[str, int | None, bool, str | None]] = []
+        self.batch_calls: list[tuple[list[str], int | None, bool, str | None]] = []
 
-    def add_url(self, url: str, *, prefer_height: int | None = None, auto_download: bool = False) -> None:
-        self.added.append((url, prefer_height, auto_download))
+    def add_url(self, url: str, *, prefer_height: int | None = None, auto_download: bool = False,
+                subfolder: str | None = None) -> None:
+        self.added.append((url, prefer_height, auto_download, subfolder))
 
-    def add_urls(self, urls: list[str], *, prefer_height: int | None = None, auto_download: bool = False) -> int:
+    def add_urls(self, urls: list[str], *, prefer_height: int | None = None, auto_download: bool = False,
+                 subfolder: str | None = None) -> int:
         clean = list(urls)
-        self.batch_calls.append((clean, prefer_height, auto_download))
+        self.batch_calls.append((clean, prefer_height, auto_download, subfolder))
         for u in clean:
-            self.added.append((u, prefer_height, auto_download))
+            self.added.append((u, prefer_height, auto_download, subfolder))
         return len(clean)
 
 
@@ -368,9 +371,9 @@ class HanimeUiTests(unittest.TestCase):
         self.app.processEvents()
 
         self.assertEqual(len(ctx.tasks.batch_calls), 1)
-        urls, pref_h, auto_dl = ctx.tasks.batch_calls[0]
+        urls, pref_h, auto_dl, sub = ctx.tasks.batch_calls[0]
         self.assertEqual(urls, ['https://hanime1.me/watch?v=3001', 'https://hanime1.me/watch?v=3002'])
-        self.assertEqual((pref_h, auto_dl), (720, True))
+        self.assertEqual((pref_h, auto_dl, sub), (720, True, 'hanime'))
 
         # 普通模式下直接单击卡片封面进入视频详情页（且默认不自动开始播放）
         thumb0 = cards[0].thumb
@@ -393,6 +396,59 @@ class HanimeUiTests(unittest.TestCase):
         page.batch_remove_btn.click()
         self.app.processEvents()
         self.assertEqual(page.library.watchlist_count(), 0)
+
+    def test_collections_playback_shuffle_and_dedicated_subfolder(self):
+        routes = {
+            parse.HOME_URL: test_core.FakeResp(200, test_core.HOME_HTML),
+            'https://hanime1.me/watch?v=3001': test_core.FakeResp(200, DETAIL_3001_HTML),
+            'https://hanime1.me/watch?v=3002': test_core.FakeResp(200, DETAIL_3002_HTML),
+        }
+        _bridge, ctx, client = self._make_context_and_client(routes)
+        backends: list[FakePlayerBackend] = []
+        page = HanimePage(ctx, client, player_backend_factory=lambda wid: (backends.append(FakePlayerBackend(wid)) or backends[-1]))
+        self.addCleanup(page.close)
+        self.assertTrue(_wait_until(self.app, lambda: page._stack.currentWidget() is page._scroll))
+
+        # 创建自定义收藏夹并加入 2 个视频
+        col = page.library.create_collection('精选')
+        page.library.add_to_collection(col.id, [
+            parse.HanimeVideo(title='視頻 3001', url='https://hanime1.me/watch?v=3001', video_id='3001'),
+            parse.HanimeVideo(title='視頻 3002', url='https://hanime1.me/watch?v=3002', video_id='3002'),
+        ])
+        page.open_collections(col.id, push=True)
+        self.app.processEvents()
+        self.assertEqual(page._current_route.kind, 'collections')
+        self.assertEqual(len(page._selector.cards()), 2)
+        self.assertEqual(page.collections_btn.text(), '收藏夹 (2)')
+
+        # 开启「按收藏夹分子目录」后下载本收藏夹 -> subfolder='hanime/精选'
+        page._collection_subfolder = True
+        page._download_entire_collection(page.library.get_collection(col.id))
+        self.app.processEvents()
+        self.assertEqual(ctx.tasks.batch_calls[-1][3], 'hanime/精选')
+
+        # 收藏夹随机播放：进入队列播放并播完自动切到另一项
+        page._start_collection_queue(col.id, start_index=0, shuffle=True, autoplay=True)
+        self.assertTrue(_wait_until(
+            self.app,
+            lambda: page._current_detail is not None and page._player.is_playing_started(),
+        ))
+        self.assertTrue(page._queue.is_active())
+        self.assertTrue(page._queue.shuffle)
+        first_id = page._current_detail.video_id
+        self.assertIn(first_id, ('3001', '3002'))
+
+        backends[0].state = PlayerState(time_pos=600.0, duration=600.0, paused=True, eof_reached=True, core_idle=False)
+        page._player._poll()
+        self.assertTrue(_wait_until(
+            self.app,
+            lambda: page._current_detail is not None and page._current_detail.video_id != first_id,
+        ))
+
+        # 打开管理页面正常渲染
+        page.open_manage(push=True)
+        self.app.processEvents()
+        self.assertEqual(page._current_route.kind, 'manage')
 
     def test_search_pager_direct_jump_and_fly_particle(self):
         from PySide6.QtCore import QPointF, QRect

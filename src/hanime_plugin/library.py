@@ -1,11 +1,13 @@
-"""Hanime 插件的观看列表（播放列表）与观看历史持久化存储。
+"""Hanime 插件的观看列表、自定义多收藏夹、观看历史与顺序/随机播放队列。
 
 数据保存在插件自己的数据目录（context.storage JSON），与宿主下载历史互相独立。
 """
 from __future__ import annotations
 
+import random
 import threading
 import time
+import uuid
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -14,6 +16,9 @@ from . import parse
 
 WATCHLIST_FILE = 'watchlist.json'
 HISTORY_FILE = 'history.json'
+COLLECTIONS_FILE = 'collections.json'
+DEFAULT_COLLECTION_ID = 'default'
+DEFAULT_COLLECTION_NAME = '默认收藏夹'
 MAX_HISTORY = 200
 
 
@@ -31,6 +36,13 @@ def _video_key(video_id: str = '', url: str = '') -> str:
     if vid:
         return f'id:{vid}'
     return f'url:{(url or "").strip()}'
+
+
+def _normalize_key(key_or_url: str) -> str:
+    raw = (key_or_url or '').strip()
+    if raw.startswith(('id:', 'url:')):
+        return raw
+    return _video_key(url=raw) if '://' in raw else _video_key(video_id=raw)
 
 
 def _normalize_fields(item: Any) -> dict[str, str]:
@@ -99,6 +111,14 @@ class WatchItem:
 
 
 @dataclass(frozen=True)
+class Collection:
+    id: str
+    name: str
+    created_at: float = 0.0
+    items: tuple[WatchItem, ...] = ()
+
+
+@dataclass(frozen=True)
 class HistoryEntry:
     video_id: str
     title: str
@@ -139,14 +159,148 @@ class HistoryEntry:
         )
 
 
+def _parse_watch_item(row: Any) -> WatchItem | None:
+    if not isinstance(row, dict) or not row.get('url'):
+        return None
+    return WatchItem(
+        video_id=str(row.get('video_id') or parse.extract_video_id(str(row['url']))),
+        title=str(row.get('title') or ''),
+        url=str(row['url']),
+        thumbnail=str(row.get('thumbnail') or ''),
+        author=str(row.get('author') or ''),
+        duration=str(row.get('duration') or ''),
+        added_at=float(row.get('added_at') or 0.0),
+    )
+
+
+class PlaybackQueue:
+    """统一播放队列：支持观看列表与任意自定义收藏夹的顺序播放与随机播放。"""
+
+    def __init__(self, *, rng: random.Random | None = None):
+        self._rng = rng or random.Random()
+        self.kind: str = ''          # 'watchlist' | 'collection' | ''
+        self.source_id: str = ''
+        self.label: str = ''
+        self._original: list[WatchItem] = []
+        self._order: list[WatchItem] = []
+        self._index: int = -1
+        self.shuffle: bool = False
+
+    def clear(self) -> None:
+        self.kind = ''
+        self.source_id = ''
+        self.label = ''
+        self._original.clear()
+        self._order.clear()
+        self._index = -1
+        self.shuffle = False
+
+    def is_active(self) -> bool:
+        return bool(self._order) and 0 <= self._index < len(self._order)
+
+    def start(
+        self,
+        items: list[WatchItem] | tuple[WatchItem, ...],
+        *,
+        kind: str,
+        source_id: str = '',
+        label: str = '',
+        start_index: int = 0,
+        shuffle: bool = False,
+    ) -> WatchItem | None:
+        clean = list(items)
+        if not clean:
+            self.clear()
+            return None
+        self.kind = kind
+        self.source_id = source_id
+        self.label = label
+        self._original = list(clean)
+        self.shuffle = bool(shuffle)
+        if self.shuffle:
+            if 0 <= start_index < len(clean) and start_index != 0:
+                chosen = clean[start_index]
+                rest = [x for i, x in enumerate(clean) if i != start_index]
+                self._rng.shuffle(rest)
+                self._order = [chosen, *rest]
+            else:
+                self._order = list(clean)
+                self._rng.shuffle(self._order)
+            self._index = 0
+        else:
+            self._order = list(clean)
+            self._index = max(0, min(len(clean) - 1, int(start_index)))
+        return self._order[self._index]
+
+    def set_shuffle(self, enabled: bool) -> None:
+        want = bool(enabled)
+        if self.shuffle == want or not self._original:
+            self.shuffle = want
+            return
+        cur = self.current()
+        self.shuffle = want
+        if want:
+            if cur is not None:
+                rest = [x for x in self._original if x.key != cur.key]
+                self._rng.shuffle(rest)
+                self._order = [cur, *rest]
+                self._index = 0
+            else:
+                self._order = list(self._original)
+                self._rng.shuffle(self._order)
+                self._index = 0
+        else:
+            self._order = list(self._original)
+            if cur is not None:
+                idx = next((i for i, x in enumerate(self._order) if x.key == cur.key), 0)
+                self._index = idx
+            else:
+                self._index = 0
+
+    def sync_current(self, url_or_id: str) -> bool:
+        k = _normalize_key(url_or_id)
+        idx = next((i for i, x in enumerate(self._order) if x.key == k), -1)
+        if idx >= 0:
+            self._index = idx
+            return True
+        return False
+
+    def current(self) -> WatchItem | None:
+        if 0 <= self._index < len(self._order):
+            return self._order[self._index]
+        return None
+
+    def position_info(self) -> tuple[int, int]:
+        return self._index, len(self._order)
+
+    def has_prev(self) -> bool:
+        return self._index > 0
+
+    def has_next(self) -> bool:
+        return 0 <= self._index < len(self._order) - 1
+
+    def step_prev(self) -> WatchItem | None:
+        if not self.has_prev():
+            return None
+        self._index -= 1
+        return self._order[self._index]
+
+    def step_next(self) -> WatchItem | None:
+        if not self.has_next():
+            return None
+        self._index += 1
+        return self._order[self._index]
+
+
 class WatchLibrary:
-    """线程安全的观看列表与观看历史管理器。"""
+    """线程安全的观看列表、自定义多收藏夹与观看历史管理器。"""
 
     def __init__(self, storage: Any):
         self._storage = storage
         self._lock = threading.RLock()
         self._watchlist: list[WatchItem] = []
         self._history: list[HistoryEntry] = []
+        self._collections: list[dict[str, Any]] = []
         self._load()
 
     def _load(self) -> None:
@@ -154,18 +308,8 @@ class WatchLibrary:
         if isinstance(raw_wl, list):
             seen: set[str] = set()
             for row in raw_wl:
-                if not isinstance(row, dict) or not row.get('url'):
-                    continue
-                item = WatchItem(
-                    video_id=str(row.get('video_id') or parse.extract_video_id(str(row['url']))),
-                    title=str(row.get('title') or ''),
-                    url=str(row['url']),
-                    thumbnail=str(row.get('thumbnail') or ''),
-                    author=str(row.get('author') or ''),
-                    duration=str(row.get('duration') or ''),
-                    added_at=float(row.get('added_at') or 0.0),
-                )
-                if item.key not in seen:
+                item = _parse_watch_item(row)
+                if item is not None and item.key not in seen:
                     seen.add(item.key)
                     self._watchlist.append(item)
 
@@ -191,11 +335,229 @@ class WatchLibrary:
                     seen.add(entry.key)
                     self._history.append(entry)
 
+        raw_cols = self._storage.load_json(COLLECTIONS_FILE, None)
+        if isinstance(raw_cols, list):
+            seen_ids: set[str] = set()
+            for col in raw_cols:
+                if not isinstance(col, dict):
+                    continue
+                cid = str(col.get('id') or '').strip()
+                cname = str(col.get('name') or '').strip()
+                if not cid or not cname or cid in seen_ids:
+                    continue
+                seen_ids.add(cid)
+                items: list[WatchItem] = []
+                seen_items: set[str] = set()
+                for r in (col.get('items') or []):
+                    it = _parse_watch_item(r)
+                    if it is not None and it.key not in seen_items:
+                        seen_items.add(it.key)
+                        items.append(it)
+                self._collections.append({
+                    'id': cid,
+                    'name': cname,
+                    'created_at': float(col.get('created_at') or 0.0),
+                    'items': items,
+                })
+
+        if not any(c['id'] == DEFAULT_COLLECTION_ID for c in self._collections):
+            self._collections.insert(0, {
+                'id': DEFAULT_COLLECTION_ID,
+                'name': DEFAULT_COLLECTION_NAME,
+                'created_at': time.time(),
+                'items': [],
+            })
+
     def _save_watchlist_locked(self) -> None:
         self._storage.save_json(WATCHLIST_FILE, [asdict(x) for x in self._watchlist])
 
     def _save_history_locked(self) -> None:
         self._storage.save_json(HISTORY_FILE, [asdict(x) for x in self._history])
+
+    def _save_collections_locked(self) -> None:
+        payload = [
+            {
+                'id': c['id'],
+                'name': c['name'],
+                'created_at': c['created_at'],
+                'items': [asdict(it) for it in c['items']],
+            }
+            for c in self._collections
+        ]
+        self._storage.save_json(COLLECTIONS_FILE, payload)
+
+    def _to_collection(self, raw: dict[str, Any]) -> Collection:
+        return Collection(
+            id=raw['id'],
+            name=raw['name'],
+            created_at=float(raw.get('created_at') or 0.0),
+            items=tuple(raw['items']),
+        )
+
+    # ------------------------------------------------------------ 自定义多收藏夹
+
+    def collections(self) -> list[Collection]:
+        with self._lock:
+            return [self._to_collection(c) for c in self._collections]
+
+    def get_collection(self, col_id: str) -> Collection | None:
+        with self._lock:
+            raw = next((c for c in self._collections if c['id'] == col_id), None)
+            return self._to_collection(raw) if raw is not None else None
+
+    def total_favorites_count(self) -> int:
+        with self._lock:
+            keys = {it.key for c in self._collections for it in c['items']}
+            return len(keys)
+
+    def collections_containing(self, key_or_url: str) -> list[Collection]:
+        k = _normalize_key(key_or_url)
+        with self._lock:
+            return [self._to_collection(c) for c in self._collections if any(it.key == k for it in c['items'])]
+
+    def is_favorited(self, key_or_url: str) -> bool:
+        k = _normalize_key(key_or_url)
+        with self._lock:
+            return any(it.key == k for c in self._collections for it in c['items'])
+
+    def create_collection(self, name: str) -> Collection:
+        clean = (name or '').strip()
+        if not clean:
+            raise ValueError('收藏夹名称不能为空')
+        if len(clean) > 40:
+            clean = clean[:40]
+        with self._lock:
+            if any(c['name'].lower() == clean.lower() for c in self._collections):
+                raise ValueError(f'已存在同名收藏夹「{clean}」')
+            raw = {
+                'id': f'col-{uuid.uuid4().hex[:8]}',
+                'name': clean,
+                'created_at': time.time(),
+                'items': [],
+            }
+            self._collections.append(raw)
+            self._save_collections_locked()
+            return self._to_collection(raw)
+
+    def rename_collection(self, col_id: str, new_name: str) -> Collection:
+        clean = (new_name or '').strip()
+        if not clean:
+            raise ValueError('收藏夹名称不能为空')
+        if len(clean) > 40:
+            clean = clean[:40]
+        with self._lock:
+            target = next((c for c in self._collections if c['id'] == col_id), None)
+            if target is None:
+                raise ValueError('收藏夹不存在')
+            if any(c['id'] != col_id and c['name'].lower() == clean.lower() for c in self._collections):
+                raise ValueError(f'已存在同名收藏夹「{clean}」')
+            target['name'] = clean
+            self._save_collections_locked()
+            return self._to_collection(target)
+
+    def delete_collection(self, col_id: str) -> bool:
+        if col_id == DEFAULT_COLLECTION_ID:
+            raise ValueError('默认收藏夹不能删除（可以重命名或清空内容）')
+        with self._lock:
+            before = len(self._collections)
+            self._collections = [c for c in self._collections if c['id'] != col_id]
+            if len(self._collections) == before:
+                return False
+            self._save_collections_locked()
+            return True
+
+    def add_to_collection(self, col_id: str, items: Iterable[Any]) -> tuple[int, int]:
+        now = time.time()
+        added = 0
+        skipped = 0
+        with self._lock:
+            target = next((c for c in self._collections if c['id'] == col_id), None)
+            if target is None:
+                raise ValueError('收藏夹不存在')
+            existing = {x.key for x in target['items']}
+            for raw in items:
+                fields = _normalize_fields(raw)
+                if not fields['url']:
+                    continue
+                k = _video_key(fields['video_id'], fields['url'])
+                if k in existing:
+                    skipped += 1
+                    continue
+                existing.add(k)
+                target['items'].append(WatchItem(
+                    video_id=fields['video_id'],
+                    title=fields['title'] or f'Hanime {fields["video_id"]}',
+                    url=fields['url'],
+                    thumbnail=fields['thumbnail'],
+                    author=fields['author'],
+                    duration=fields['duration'],
+                    added_at=now,
+                ))
+                added += 1
+            if added:
+                self._save_collections_locked()
+        return added, skipped
+
+    def remove_from_collection(self, col_id: str, keys_or_urls: Iterable[str]) -> int:
+        targets = {_normalize_key(x) for x in keys_or_urls if x}
+        if not targets:
+            return 0
+        with self._lock:
+            col = next((c for c in self._collections if c['id'] == col_id), None)
+            if col is None:
+                return 0
+            before = len(col['items'])
+            col['items'] = [x for x in col['items'] if x.key not in targets]
+            removed = before - len(col['items'])
+            if removed:
+                self._save_collections_locked()
+            return removed
+
+    def move_in_collection(self, col_id: str, key_or_url: str, delta: int) -> bool:
+        k = _normalize_key(key_or_url)
+        with self._lock:
+            col = next((c for c in self._collections if c['id'] == col_id), None)
+            if col is None:
+                return False
+            items = col['items']
+            idx = next((i for i, x in enumerate(items) if x.key == k), -1)
+            new_idx = idx + delta
+            if idx < 0 or not (0 <= new_idx < len(items)):
+                return False
+            items[idx], items[new_idx] = items[new_idx], items[idx]
+            self._save_collections_locked()
+            return True
+
+    def move_items_between_collections(self, src_id: str, dst_id: str, keys_or_urls: Iterable[str]) -> int:
+        if src_id == dst_id:
+            return 0
+        targets = {_normalize_key(x) for x in keys_or_urls if x}
+        if not targets:
+            return 0
+        with self._lock:
+            src = next((c for c in self._collections if c['id'] == src_id), None)
+            dst = next((c for c in self._collections if c['id'] == dst_id), None)
+            if src is None or dst is None:
+                return 0
+            moving = [x for x in src['items'] if x.key in targets]
+            if not moving:
+                return 0
+            dst_keys = {x.key for x in dst['items']}
+            for it in moving:
+                if it.key not in dst_keys:
+                    dst_keys.add(it.key)
+                    dst['items'].append(it)
+            src['items'] = [x for x in src['items'] if x.key not in targets]
+            self._save_collections_locked()
+            return len(moving)
+
+    def clear_collection(self, col_id: str) -> None:
+        with self._lock:
+            col = next((c for c in self._collections if c['id'] == col_id), None)
+            if col is None or not col['items']:
+                return
+            col['items'].clear()
+            self._save_collections_locked()
 
     # ------------------------------------------------------------ 观看列表
 
@@ -208,7 +570,7 @@ class WatchLibrary:
             return len(self._watchlist)
 
     def in_watchlist(self, key_or_url: str) -> bool:
-        k = _video_key(url=key_or_url) if '://' in key_or_url else _video_key(video_id=key_or_url)
+        k = _normalize_key(key_or_url)
         with self._lock:
             return any(x.key == k for x in self._watchlist)
 
@@ -246,10 +608,7 @@ class WatchLibrary:
         return self.remove_many_from_watchlist([key_or_url]) > 0
 
     def remove_many_from_watchlist(self, keys_or_urls: Iterable[str]) -> int:
-        targets = {
-            _video_key(url=x) if '://' in x else _video_key(video_id=x)
-            for x in keys_or_urls if x
-        }
+        targets = {_normalize_key(x) for x in keys_or_urls if x}
         if not targets:
             return 0
         with self._lock:
@@ -261,7 +620,7 @@ class WatchLibrary:
             return removed
 
     def move_watchlist_item(self, key_or_url: str, delta: int) -> bool:
-        k = _video_key(url=key_or_url) if '://' in key_or_url else _video_key(video_id=key_or_url)
+        k = _normalize_key(key_or_url)
         with self._lock:
             idx = next((i for i, x in enumerate(self._watchlist) if x.key == k), -1)
             if idx < 0:
@@ -281,7 +640,7 @@ class WatchLibrary:
             self._save_watchlist_locked()
 
     def watchlist_index(self, key_or_url: str) -> int:
-        k = _video_key(url=key_or_url) if '://' in key_or_url else _video_key(video_id=key_or_url)
+        k = _normalize_key(key_or_url)
         with self._lock:
             return next((i for i, x in enumerate(self._watchlist) if x.key == k), -1)
 
@@ -303,7 +662,7 @@ class WatchLibrary:
             return list(self._history)
 
     def get_history(self, key_or_url: str) -> HistoryEntry | None:
-        k = _video_key(url=key_or_url) if '://' in key_or_url else _video_key(video_id=key_or_url)
+        k = _normalize_key(key_or_url)
         with self._lock:
             return next((x for x in self._history if x.key == k), None)
 
@@ -351,7 +710,7 @@ class WatchLibrary:
         *,
         quality: str = '',
     ) -> bool:
-        k = _video_key(url=key_or_url) if '://' in key_or_url else _video_key(video_id=key_or_url)
+        k = _normalize_key(key_or_url)
         pos = max(0.0, float(position or 0.0))
         dur = max(0.0, float(total_duration or 0.0))
         with self._lock:
@@ -378,10 +737,7 @@ class WatchLibrary:
         return self.remove_many_history([key_or_url]) > 0
 
     def remove_many_history(self, keys_or_urls: Iterable[str]) -> int:
-        targets = {
-            _video_key(url=x) if '://' in x else _video_key(video_id=x)
-            for x in keys_or_urls if x
-        }
+        targets = {_normalize_key(x) for x in keys_or_urls if x}
         if not targets:
             return 0
         with self._lock:
@@ -398,3 +754,60 @@ class WatchLibrary:
                 return
             self._history.clear()
             self._save_history_locked()
+
+    # ------------------------------------------------------------ 备份导出 / 恢复
+
+    def export_backup(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                'version': 1,
+                'exported_at': time.time(),
+                'collections': [
+                    {
+                        'id': c['id'],
+                        'name': c['name'],
+                        'created_at': c['created_at'],
+                        'items': [asdict(it) for it in c['items']],
+                    }
+                    for c in self._collections
+                ],
+                'watchlist': [asdict(x) for x in self._watchlist],
+            }
+
+    def import_backup(self, data: dict[str, Any]) -> tuple[int, int]:
+        """合并导入收藏夹与观看列表备份，返回 (新增收藏条数, 新增观看列表条数)。"""
+        if not isinstance(data, dict):
+            raise ValueError('备份文件格式无效')
+        fav_added = 0
+        wl_added = 0
+        with self._lock:
+            for raw_col in (data.get('collections') or []):
+                if not isinstance(raw_col, dict):
+                    continue
+                cname = str(raw_col.get('name') or '').strip()
+                if not cname:
+                    continue
+                existing = next((c for c in self._collections if c['name'].lower() == cname.lower()), None)
+                if existing is None:
+                    cid = str(raw_col.get('id') or f'col-{uuid.uuid4().hex[:8]}')
+                    if any(c['id'] == cid for c in self._collections):
+                        cid = f'col-{uuid.uuid4().hex[:8]}'
+                    existing = {
+                        'id': cid,
+                        'name': cname[:40],
+                        'created_at': float(raw_col.get('created_at') or time.time()),
+                        'items': [],
+                    }
+                    self._collections.append(existing)
+                parsed_items = [it for r in (raw_col.get('items') or []) if (it := _parse_watch_item(r)) is not None]
+                keys = {x.key for x in existing['items']}
+                for it in parsed_items:
+                    if it.key not in keys:
+                        keys.add(it.key)
+                        existing['items'].append(it)
+                        fav_added += 1
+            self._save_collections_locked()
+
+            wl_items = [it for r in (data.get('watchlist') or []) if (it := _parse_watch_item(r)) is not None]
+            wl_added, _ = self.add_to_watchlist(wl_items)
+        return fav_added, wl_added

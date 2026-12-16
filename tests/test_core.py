@@ -479,8 +479,15 @@ class ClientAndExtractorTests(unittest.TestCase):
         self.assertEqual(info['id'], '9999')
         self.assertEqual(info['title'], '測試詳情標題')
         self.assertEqual(info['age_limit'], 18)
+        self.assertEqual(info['vd_subfolder'], 'hanime')
         self.assertEqual([f['height'] for f in info['formats']], [1080, 720, 480])
         self.assertNotIn('width', info['formats'][0])
+
+        # 自定义与关闭独立下载目录
+        ctx.storage.save_json('prefs.json', {'separate_download_dir': True, 'download_subfolder': 'my-hanime'})
+        self.assertEqual(ie._real_extract('https://hanime1.me/watch?v=9999')['vd_subfolder'], 'my-hanime')
+        ctx.storage.save_json('prefs.json', {'separate_download_dir': False})
+        self.assertNotIn('vd_subfolder', ie._real_extract('https://hanime1.me/watch?v=9999'))
 
         # 验证与宿主 core.build_options 兼容
         if HOST_ROOT.is_dir():

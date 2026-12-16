@@ -1,6 +1,7 @@
 """观看列表（Watchlist）与观看历史（History）持久化离线测试。"""
 from __future__ import annotations
 
+import random
 import sys
 import unittest
 from pathlib import Path
@@ -12,7 +13,13 @@ for p in (str(PLUGIN_ROOT / 'src'), str(PLUGIN_ROOT / 'vendor'), str(PLUGIN_ROOT
 
 import test_core  # noqa: E402
 from hanime_plugin import parse  # noqa: E402
-from hanime_plugin.library import WatchLibrary, format_time  # noqa: E402
+from hanime_plugin.library import (  # noqa: E402
+    DEFAULT_COLLECTION_ID,
+    PlaybackQueue,
+    WatchItem,
+    WatchLibrary,
+    format_time,
+)
 
 
 class WatchLibraryTests(unittest.TestCase):
@@ -83,6 +90,70 @@ class WatchLibraryTests(unittest.TestCase):
         self.assertEqual(format_time(0), '00:00')
         self.assertEqual(format_time(95), '01:35')
         self.assertEqual(format_time(3665), '1:01:05')
+
+    def test_custom_multi_collections_and_backup(self):
+        storage = test_core.FakeStorage()
+        lib = WatchLibrary(storage)
+        self.assertEqual(len(lib.collections()), 1)
+        self.assertEqual(lib.collections()[0].id, DEFAULT_COLLECTION_ID)
+
+        # 新建、重名校验、重命名与默认收藏夹保护
+        c1 = lib.create_collection('精选')
+        with self.assertRaises(ValueError):
+            lib.create_collection('精选')
+        with self.assertRaises(ValueError):
+            lib.delete_collection(DEFAULT_COLLECTION_ID)
+
+        added, skipped = lib.add_to_collection(c1.id, [self._v('1'), self._v('2'), self._v('1')])
+        self.assertEqual((added, skipped), (2, 1))
+        self.assertTrue(lib.is_favorited('https://hanime1.me/watch?v=1'))
+        self.assertEqual([c.name for c in lib.collections_containing('https://hanime1.me/watch?v=1')], ['精选'])
+
+        # 排序与跨收藏夹移动
+        self.assertTrue(lib.move_in_collection(c1.id, 'https://hanime1.me/watch?v=2', -1))
+        self.assertEqual([x.video_id for x in lib.get_collection(c1.id).items], ['2', '1'])
+
+        moved = lib.move_items_between_collections(c1.id, DEFAULT_COLLECTION_ID, ['https://hanime1.me/watch?v=1'])
+        self.assertEqual(moved, 1)
+        self.assertEqual([x.video_id for x in lib.get_collection(c1.id).items], ['2'])
+        self.assertEqual([x.video_id for x in lib.get_collection(DEFAULT_COLLECTION_ID).items], ['1'])
+
+        # 持久化 + 备份导出/导入
+        backup = lib.export_backup()
+        storage2 = test_core.FakeStorage()
+        lib2 = WatchLibrary(storage2)
+        fav_n, _ = lib2.import_backup(backup)
+        self.assertEqual(fav_n, 2)
+        self.assertEqual(len(lib2.collections()), 2)
+
+        lib.rename_collection(c1.id, '必看')
+        self.assertEqual(lib.get_collection(c1.id).name, '必看')
+        self.assertTrue(lib.delete_collection(c1.id))
+        self.assertEqual(len(lib.collections()), 1)
+
+    def test_playback_queue_sequential_and_shuffle(self):
+        items = [WatchItem(video_id=str(i), title=f'V{i}', url=f'https://hanime1.me/watch?v={i}') for i in range(1, 7)]
+        q = PlaybackQueue(rng=random.Random(42))
+        first = q.start(items, kind='collection', source_id='c1', label='收藏夹「精选」', start_index=1, shuffle=False)
+        self.assertEqual(first.video_id, '2')
+        self.assertTrue(q.has_prev() and q.has_next())
+        self.assertEqual(q.step_next().video_id, '3')
+        self.assertEqual(q.step_prev().video_id, '2')
+
+        # 实时开启随机：当前播放项保持在第 0 位，其余项打乱且不重复
+        q.set_shuffle(True)
+        self.assertEqual(q.current().video_id, '2')
+        self.assertEqual(q.position_info(), (0, 6))
+        visited = [q.current().video_id]
+        while q.has_next():
+            visited.append(q.step_next().video_id)
+        self.assertEqual(sorted(visited), ['1', '2', '3', '4', '5', '6'])
+
+        # 关闭随机：恢复原始顺序并停在当前项
+        cur_id = q.current().video_id
+        q.set_shuffle(False)
+        self.assertEqual(q.current().video_id, cur_id)
+        self.assertEqual(q.position_info()[0], int(cur_id) - 1)
 
 
 if __name__ == '__main__':

@@ -6,9 +6,12 @@
 from __future__ import annotations
 
 import datetime
+import json
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QSize, Qt
@@ -16,11 +19,14 @@ from PySide6.QtGui import QFont, QIntValidator, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLayout,
     QLineEdit,
+    QMenu,
     QPushButton,
     QScrollArea,
     QStackedWidget,
@@ -30,7 +36,15 @@ from PySide6.QtWidgets import (
 
 from . import anim, parse
 from .client import HanimeClient, HanimeClientError, VerificationRequiredError
-from .library import HistoryEntry, WatchItem, WatchLibrary, format_time
+from .library import (
+    DEFAULT_COLLECTION_ID,
+    Collection,
+    HistoryEntry,
+    PlaybackQueue,
+    WatchItem,
+    WatchLibrary,
+    format_time,
+)
 from .player import EmbeddedPlayerWidget
 from .selection import (
     FlowLayout,
@@ -66,7 +80,7 @@ def _format_watched_time(ts: float) -> str:
 
 @dataclass(frozen=True)
 class _Route:
-    kind: str       # 'home' | 'search' | 'detail' | 'watchlist' | 'history'
+    kind: str       # 'home' | 'search' | 'detail' | 'watchlist' | 'collections' | 'history' | 'manage'
     target: str = ''
     title: str = ''
     playlist_mode: bool = False
@@ -88,6 +102,8 @@ class HanimePage(QWidget):
         self.context = context
         self.client = client
         self.library = WatchLibrary(context.storage)
+        self._queue = PlaybackQueue()
+        self._active_collection_id = DEFAULT_COLLECTION_ID
         self.setObjectName('hanimeRoot')
 
         self._gen = 0
@@ -104,11 +120,14 @@ class HanimePage(QWidget):
         self._adult_ok = bool(prefs.get('adult_confirmed', False))
         self._prefer_quality = str(prefs.get('prefer_quality') or '')
         self._auto_advance = bool(prefs.get('auto_advance', True))
+        self._separate_dl_dir = bool(prefs.get('separate_download_dir', True))
+        self._dl_subfolder = str(prefs.get('download_subfolder') or 'hanime').strip() or 'hanime'
+        self._collection_subfolder = bool(prefs.get('collection_subfolder', False))
 
         self._build_ui()
         self._apply_theme()
         self.context.ui.on_theme_changed(self._on_theme_changed)
-        self._refresh_watchlist_nav()
+        self._refresh_nav_counts()
 
         if not self._adult_ok:
             self._stack.setCurrentWidget(self._adult_view)
@@ -410,10 +429,20 @@ class HanimePage(QWidget):
         self.watchlist_btn.clicked.connect(lambda: self.open_watchlist(push=True))
         tl.addWidget(self.watchlist_btn)
 
+        self.collections_btn = QPushButton('收藏夹')
+        self.collections_btn.setObjectName('hanimeBtn')
+        self.collections_btn.clicked.connect(lambda: self.open_collections(push=True))
+        tl.addWidget(self.collections_btn)
+
         self.history_btn = QPushButton('历史记录')
         self.history_btn.setObjectName('hanimeBtn')
         self.history_btn.clicked.connect(lambda: self.open_history(push=True))
         tl.addWidget(self.history_btn)
+
+        self.manage_btn = QPushButton('管理')
+        self.manage_btn.setObjectName('hanimeBtn')
+        self.manage_btn.clicked.connect(lambda: self.open_manage(push=True))
+        tl.addWidget(self.manage_btn)
 
         self.search_input = QLineEdit()
         self.search_input.setObjectName('hanimeSearchInput')
@@ -477,6 +506,17 @@ class HanimePage(QWidget):
         self.batch_watchlist_btn.setObjectName('hanimeDarkBtn')
         self.batch_watchlist_btn.clicked.connect(self._batch_add_to_watchlist)
         bl.addWidget(self.batch_watchlist_btn)
+
+        self.batch_fav_btn = QPushButton('批量收藏…')
+        self.batch_fav_btn.setObjectName('hanimeBtn')
+        self.batch_fav_btn.clicked.connect(self._batch_add_to_collection)
+        bl.addWidget(self.batch_fav_btn)
+
+        self.batch_move_col_btn = QPushButton('移动到收藏夹…')
+        self.batch_move_col_btn.setObjectName('hanimeBtn')
+        self.batch_move_col_btn.clicked.connect(self._batch_move_collection)
+        self.batch_move_col_btn.hide()
+        bl.addWidget(self.batch_move_col_btn)
 
         self.batch_remove_btn = QPushButton('批量移出')
         self.batch_remove_btn.setObjectName('hanimeDangerBtn')
@@ -667,8 +707,13 @@ class HanimePage(QWidget):
         self.status_badge.style().polish(self.status_badge)
 
     def _refresh_watchlist_nav(self) -> None:
-        n = self.library.watchlist_count()
-        self.watchlist_btn.setText(f'观看列表 ({n})' if n else '观看列表')
+        self._refresh_nav_counts()
+
+    def _refresh_nav_counts(self) -> None:
+        wn = self.library.watchlist_count()
+        self.watchlist_btn.setText(f'观看列表 ({wn})' if wn else '观看列表')
+        fn = self.library.total_favorites_count()
+        self.collections_btn.setText(f'收藏夹 ({fn})' if fn else '收藏夹')
 
     def _confirm_adult(self) -> None:
         self._adult_ok = True
@@ -717,7 +762,7 @@ class HanimePage(QWidget):
             self._sel_mode_btn.setText('退出多选' if mode_on else '多选')
             self._sel_mode_btn.blockSignals(False)
         show = count > 0 or mode_on
-        visible = show and self._current_route.kind in ('home', 'search', 'watchlist', 'history')
+        visible = show and self._current_route.kind in ('home', 'search', 'watchlist', 'collections', 'history')
         self._batch_bar.setVisible(visible)
         if visible:
             self._position_batch_bar()
@@ -731,14 +776,21 @@ class HanimePage(QWidget):
         self.batch_download_btn.setEnabled(has_sel)
         self.batch_parse_btn.setEnabled(has_sel)
         self.batch_watchlist_btn.setEnabled(has_sel)
+        self.batch_fav_btn.setEnabled(has_sel)
+        self.batch_move_col_btn.setEnabled(has_sel)
         self.batch_remove_btn.setEnabled(has_sel)
 
         is_wl = self._current_route.kind == 'watchlist'
+        is_col = self._current_route.kind == 'collections'
         is_hist = self._current_route.kind == 'history'
         self.batch_watchlist_btn.setVisible(not is_wl)
-        self.batch_remove_btn.setVisible(is_wl or is_hist)
+        self.batch_fav_btn.setVisible(not is_col)
+        self.batch_move_col_btn.setVisible(is_col and len(self.library.collections()) > 1)
+        self.batch_remove_btn.setVisible(is_wl or is_col or is_hist)
         if is_wl:
             self.batch_remove_btn.setText('批量移出列表')
+        elif is_col:
+            self.batch_remove_btn.setText('批量移出收藏夹')
         elif is_hist:
             self.batch_remove_btn.setText('批量删除记录')
 
@@ -753,11 +805,39 @@ class HanimePage(QWidget):
         self._selector.clear_selection()
         self._on_selection_changed()
 
-    def _submit_urls(self, urls: list[str], *, prefer_height: int | None, auto_download: bool) -> int:
+    def _resolve_download_subfolder(self, *, collection_name: str = '') -> str | None:
+        if not self._separate_dl_dir:
+            return None
+        base = (self._dl_subfolder or 'hanime').strip() or 'hanime'
+        if collection_name and self._collection_subfolder:
+            return f'{base}/{collection_name}'
+        return base
+
+    def _submit_urls(
+        self,
+        urls: list[str],
+        *,
+        prefer_height: int | None,
+        auto_download: bool,
+        collection_name: str = '',
+    ) -> int:
+        sub = self._resolve_download_subfolder(collection_name=collection_name)
         if hasattr(self.context.tasks, 'add_urls'):
-            return int(self.context.tasks.add_urls(urls, prefer_height=prefer_height, auto_download=auto_download) or 0)
+            try:
+                return int(
+                    self.context.tasks.add_urls(
+                        urls, prefer_height=prefer_height, auto_download=auto_download, subfolder=sub
+                    ) or 0
+                )
+            except TypeError:
+                return int(
+                    self.context.tasks.add_urls(urls, prefer_height=prefer_height, auto_download=auto_download) or 0
+                )
         for u in urls:
-            self.context.tasks.add_url(u, prefer_height=prefer_height, auto_download=auto_download)
+            try:
+                self.context.tasks.add_url(u, prefer_height=prefer_height, auto_download=auto_download, subfolder=sub)
+            except TypeError:
+                self.context.tasks.add_url(u, prefer_height=prefer_height, auto_download=auto_download)
         return len(urls)
 
     def _capture_widget_source(self, widget: QWidget | None) -> list[tuple[QRect, QPixmap | None]]:
@@ -784,6 +864,10 @@ class HanimePage(QWidget):
         tl = self.watchlist_btn.mapTo(self, QPoint(0, 0))
         return QPointF(tl.x() + self.watchlist_btn.width() * 0.5, tl.y() + self.watchlist_btn.height() * 0.5)
 
+    def _collections_target_pos(self) -> QPointF:
+        tl = self.collections_btn.mapTo(self, QPoint(0, 0))
+        return QPointF(tl.x() + self.collections_btn.width() * 0.5, tl.y() + self.collections_btn.height() * 0.5)
+
     def _download_target_pos(self) -> QPointF:
         # 指向宿主左侧侧栏的「解析结果 / 下载」区域
         return QPointF(16.0, 28.0)
@@ -796,6 +880,16 @@ class HanimePage(QWidget):
             self._watchlist_target_pos(),
             accent=accent,
             on_arrive=lambda: anim.pulse_widget(self.watchlist_btn),
+        )
+
+    def _fly_to_collections(self, sources: list[tuple[QRect, QPixmap | None]]) -> None:
+        accent = self._tok('accent', '#c6613f')
+        anim.launch_fly_animation(
+            self,
+            sources,
+            self._collections_target_pos(),
+            accent=accent,
+            on_arrive=lambda: anim.pulse_widget(self.collections_btn),
         )
 
     def _fly_to_download(
@@ -823,8 +917,16 @@ class HanimePage(QWidget):
         urls = [v.url for v in videos if v.url]
         self._exit_batch_selection()
 
+        col_name = ''
+        if self._current_route.kind == 'collections':
+            col = self.library.get_collection(self._active_collection_id)
+            if col is not None:
+                col_name = col.name
+
         def _commit() -> None:
-            added = self._submit_urls(urls, prefer_height=height, auto_download=auto_download)
+            added = self._submit_urls(
+                urls, prefer_height=height, auto_download=auto_download, collection_name=col_name
+            )
             action = '加入下载队列' if auto_download else '加入解析列表'
             if added > 0:
                 self.context.ui.notify(f'已将 {added} 个视频{action}', 'ok')
@@ -838,7 +940,7 @@ class HanimePage(QWidget):
             return
         sources = self._capture_cards_sources(cards)
         added, skipped = self.library.add_to_watchlist(videos)
-        self._refresh_watchlist_nav()
+        self._refresh_nav_counts()
         self._exit_batch_selection()
         if added > 0:
             self._fly_to_watchlist(sources)
@@ -849,6 +951,89 @@ class HanimePage(QWidget):
         else:
             self.context.ui.notify('选中的视频都已在观看列表中', 'info')
 
+    def _add_videos_to_collection(
+        self,
+        col_id: str,
+        videos: list[Any],
+        sources: list[tuple[QRect, QPixmap | None]],
+    ) -> None:
+        col = self.library.get_collection(col_id)
+        if col is None:
+            return
+        added, skipped = self.library.add_to_collection(col_id, videos)
+        self._refresh_nav_counts()
+        if added > 0:
+            self._fly_to_collections(sources)
+        if added and skipped:
+            self.context.ui.notify(f'已收藏 {added} 个视频到「{col.name}」（跳过 {skipped} 个已存在）', 'ok')
+        elif added:
+            self.context.ui.notify(f'已收藏 {added} 个视频到「{col.name}」', 'ok')
+        else:
+            self.context.ui.notify(f'选中的视频都已在「{col.name}」中', 'info')
+
+    def _prompt_new_collection(self) -> Collection | None:
+        name, ok = QInputDialog.getText(self, '新建收藏夹', '请输入新收藏夹名称：')
+        if not ok or not name.strip():
+            return None
+        try:
+            col = self.library.create_collection(name.strip())
+            self._refresh_nav_counts()
+            return col
+        except ValueError as e:
+            self.context.ui.notify(str(e), 'error')
+            return None
+
+    def _batch_add_to_collection(self) -> None:
+        cards = self._selector.selected_cards()
+        videos = [c.video for c in cards]
+        if not videos:
+            return
+        sources = self._capture_cards_sources(cards)
+        cols = self.library.collections()
+        if len(cols) == 1:
+            self._exit_batch_selection()
+            self._add_videos_to_collection(cols[0].id, videos, sources)
+            return
+
+        menu = QMenu(self)
+        for col in cols:
+            menu.addAction(
+                f'{col.name} ({len(col.items)})',
+                lambda cid=col.id: (self._exit_batch_selection(), self._add_videos_to_collection(cid, videos, sources)),
+            )
+        menu.addSeparator()
+
+        def _create_and_add() -> None:
+            new_col = self._prompt_new_collection()
+            if new_col is not None:
+                self._exit_batch_selection()
+                self._add_videos_to_collection(new_col.id, videos, sources)
+
+        menu.addAction('+ 新建收藏夹并收藏…', _create_and_add)
+        menu.exec(self.batch_fav_btn.mapToGlobal(QPoint(0, 0)))
+
+    def _batch_move_collection(self) -> None:
+        if self._current_route.kind != 'collections':
+            return
+        videos = self._selector.selected_videos()
+        if not videos:
+            return
+        urls = [v.url for v in videos if v.url]
+        others = [c for c in self.library.collections() if c.id != self._active_collection_id]
+        if not others:
+            return
+        menu = QMenu(self)
+        for col in others:
+            def _move(dst_id: str = col.id, dst_name: str = col.name) -> None:
+                moved = self.library.move_items_between_collections(self._active_collection_id, dst_id, urls)
+                self._refresh_nav_counts()
+                self._exit_batch_selection()
+                if moved:
+                    self.context.ui.notify(f'已将 {moved} 个视频移动到「{dst_name}」', 'ok')
+                self.open_collections(self._active_collection_id, push=False)
+            menu.addAction(f'移动到「{col.name}」({len(col.items)})', _move)
+        menu.exec(self.batch_move_col_btn.mapToGlobal(QPoint(0, 0)))
+
     def _batch_remove_selected(self) -> None:
         videos = self._selector.selected_videos()
         if not videos:
@@ -856,10 +1041,16 @@ class HanimePage(QWidget):
         urls = [v.url for v in videos if v.url]
         if self._current_route.kind == 'watchlist':
             removed = self.library.remove_many_from_watchlist(urls)
-            self._refresh_watchlist_nav()
+            self._refresh_nav_counts()
             self._exit_batch_selection()
             self.context.ui.notify(f'已从观看列表移出 {removed} 个视频', 'info')
             self.open_watchlist(push=False)
+        elif self._current_route.kind == 'collections':
+            removed = self.library.remove_from_collection(self._active_collection_id, urls)
+            self._refresh_nav_counts()
+            self._exit_batch_selection()
+            self.context.ui.notify(f'已从收藏夹移出 {removed} 个视频', 'info')
+            self.open_collections(self._active_collection_id, push=False)
         elif self._current_route.kind == 'history':
             removed = self.library.remove_many_history(urls)
             self._exit_batch_selection()
@@ -966,10 +1157,24 @@ class HanimePage(QWidget):
             return
         self._open_route(_Route('watchlist', '', '观看列表'), push=push, use_cache=True)
 
+    def open_collections(self, col_id: str | None = None, *, push: bool = True) -> None:
+        if not self._adult_ok:
+            return
+        target = col_id or self._active_collection_id or DEFAULT_COLLECTION_ID
+        if self.library.get_collection(target) is None:
+            target = DEFAULT_COLLECTION_ID
+        self._active_collection_id = target
+        self._open_route(_Route('collections', target, '收藏夹'), push=push, use_cache=True)
+
     def open_history(self, *, push: bool = True) -> None:
         if not self._adult_ok:
             return
         self._open_route(_Route('history', '', '历史记录'), push=push, use_cache=True)
+
+    def open_manage(self, *, push: bool = True) -> None:
+        if not self._adult_ok:
+            return
+        self._open_route(_Route('manage', '', '管理与存储'), push=push, use_cache=True)
 
     def _open_route(self, route: _Route, *, push: bool, use_cache: bool) -> None:
         self._push_route(route, push=push)
@@ -979,8 +1184,15 @@ class HanimePage(QWidget):
         if route.kind == 'watchlist':
             self._render_watchlist(gen)
             return
+        if route.kind == 'collections':
+            self._active_collection_id = route.target or self._active_collection_id or DEFAULT_COLLECTION_ID
+            self._render_collections(gen)
+            return
         if route.kind == 'history':
             self._render_history(gen)
+            return
+        if route.kind == 'manage':
+            self._render_manage()
             return
 
         self._batch_bar.hide()
@@ -1140,6 +1352,21 @@ class HanimePage(QWidget):
                     lambda u=card.video.url: self._submit_urls([u], prefer_height=None, auto_download=False),
                 ),
                 extra_actions=extra_context_actions,
+            )
+            fav_sub = menu.addMenu('收藏到收藏夹')
+            containing = {c.id for c in self.library.collections_containing(card.video.url)}
+            for col in self.library.collections():
+                mark = '✓ ' if col.id in containing else ''
+                fav_sub.addAction(
+                    f'{mark}{col.name} ({len(col.items)})',
+                    lambda cid=col.id, in_c=(col.id in containing), c_ref=card: self._toggle_video_in_collection(
+                        cid, c_ref.video, currently_in=in_c, source_widget=c_ref.thumb
+                    ),
+                )
+            fav_sub.addSeparator()
+            fav_sub.addAction(
+                '+ 新建收藏夹并收藏…',
+                lambda c_ref=card: self._create_collection_and_add([c_ref.video], self._capture_widget_source(c_ref.thumb)),
             )
             menu.exec(global_pos)
 
@@ -1487,17 +1714,51 @@ class HanimePage(QWidget):
         pager.addStretch(1)
         return pager
 
+    def _toggle_video_in_collection(
+        self,
+        col_id: str,
+        video: Any,
+        *,
+        currently_in: bool,
+        source_widget: QWidget | None = None,
+    ) -> bool:
+        url = video.page_url if isinstance(video, parse.HanimeDetail) else video.url
+        col = self.library.get_collection(col_id)
+        cname = col.name if col is not None else '收藏夹'
+        if currently_in:
+            self.library.remove_from_collection(col_id, [url])
+            self._refresh_nav_counts()
+            self.context.ui.notify(f'已从「{cname}」移出', 'info')
+            return False
+        self._add_videos_to_collection(col_id, [video], self._capture_widget_source(source_widget))
+        return True
+
+    def _create_collection_and_add(
+        self,
+        videos: list[Any],
+        sources: list[tuple[QRect, QPixmap | None]],
+    ) -> Collection | None:
+        new_col = self._prompt_new_collection()
+        if new_col is not None:
+            self._add_videos_to_collection(new_col.id, videos, sources)
+        return new_col
+
     # ------------------------------------------------------------ 观看列表视图
 
     def _render_watchlist(self, gen: int) -> None:
-        self._refresh_watchlist_nav()
+        self._refresh_nav_counts()
         self._clear_scroll()
         items = self.library.watchlist()
 
         play_all_btn = QPushButton('▶ 顺序播放')
         play_all_btn.setObjectName('hanimePrimaryBtn')
         play_all_btn.setEnabled(bool(items))
-        play_all_btn.clicked.connect(self._play_watchlist_from_start)
+        play_all_btn.clicked.connect(lambda: self._start_watchlist_queue(start_index=0, shuffle=False, autoplay=True))
+
+        shuffle_btn = QPushButton('🔀 随机播放')
+        shuffle_btn.setObjectName('hanimeDarkBtn')
+        shuffle_btn.setEnabled(bool(items))
+        shuffle_btn.clicked.connect(lambda: self._start_watchlist_queue(start_index=0, shuffle=True, autoplay=True))
 
         clear_btn = QPushButton('清空列表')
         clear_btn.setObjectName('hanimeDangerBtn')
@@ -1505,7 +1766,7 @@ class HanimePage(QWidget):
         clear_btn.clicked.connect(self._clear_watchlist)
 
         self._scroll_layout.addLayout(
-            self._build_grid_hint_bar(f'观看列表（{len(items)}）', [play_all_btn, clear_btn])
+            self._build_grid_hint_bar(f'观看列表（{len(items)}）', [play_all_btn, shuffle_btn, clear_btn])
         )
 
         if not items:
@@ -1523,12 +1784,12 @@ class HanimePage(QWidget):
                     v,
                     gen,
                     badge_text=f'#{idx + 1}',
-                    on_open=lambda vid: self.open_detail(vid.url, title=vid.title, push=True, playlist_mode=True),
+                    on_open=lambda _vid, i=idx: self._start_watchlist_queue(start_index=i, shuffle=False, autoplay=False),
                 )
                 play_b = QPushButton('播放')
                 play_b.setObjectName('hanimeMiniBtn')
                 play_b.clicked.connect(
-                    lambda _=False, it=item: self.open_detail(it.url, title=it.title, push=True, playlist_mode=True)
+                    lambda _=False, i=idx: self._start_watchlist_queue(start_index=i, shuffle=False, autoplay=False)
                 )
                 card.footer_layout.addWidget(play_b)
 
@@ -1558,12 +1819,22 @@ class HanimePage(QWidget):
         self._stack.setCurrentWidget(self._scroll)
         self._on_selection_changed()
 
-    def _play_watchlist_from_start(self) -> None:
+    def _start_watchlist_queue(self, *, start_index: int = 0, shuffle: bool = False, autoplay: bool = True) -> None:
         items = self.library.watchlist()
-        if not items:
+        first = self._queue.start(
+            items,
+            kind='watchlist',
+            source_id='watchlist',
+            label='观看列表',
+            start_index=start_index,
+            shuffle=shuffle,
+        )
+        if first is None:
             return
-        first = items[0]
-        self.open_detail(first.url, title=first.title, push=True, playlist_mode=True, autoplay=True)
+        self.open_detail(first.url, title=first.title, push=True, playlist_mode=True, autoplay=autoplay)
+
+    def _play_watchlist_from_start(self) -> None:
+        self._start_watchlist_queue(start_index=0, shuffle=False, autoplay=True)
 
     def _move_watchlist(self, url: str, delta: int) -> None:
         if self.library.move_watchlist_item(url, delta):
@@ -1571,7 +1842,7 @@ class HanimePage(QWidget):
 
     def _remove_watchlist_one(self, url: str) -> None:
         self.library.remove_from_watchlist(url)
-        self._refresh_watchlist_nav()
+        self._refresh_nav_counts()
         self.open_watchlist(push=False)
 
     def _clear_watchlist(self) -> None:
@@ -1579,8 +1850,453 @@ class HanimePage(QWidget):
             return
         if self.context.ui.confirm('清空观看列表', '确定要清空全部观看列表吗？', ok='清空', danger=True):
             self.library.clear_watchlist()
-            self._refresh_watchlist_nav()
+            self._refresh_nav_counts()
             self.open_watchlist(push=False)
+
+    # ------------------------------------------------------------ 自定义多收藏夹视图
+
+    def _render_collections(self, gen: int) -> None:
+        self._refresh_nav_counts()
+        self._clear_scroll()
+        cols = self.library.collections()
+        active = self.library.get_collection(self._active_collection_id)
+        if active is None and cols:
+            active = cols[0]
+            self._active_collection_id = active.id
+        if active is None:
+            return
+
+        # 收藏夹切换条 + 新建 / 重命名 / 删除
+        tabs_panel = QFrame()
+        tabs_panel.setObjectName('hanimePanel')
+        tpl = QVBoxLayout(tabs_panel)
+        tpl.setContentsMargins(14, 12, 14, 12)
+        tpl.setSpacing(10)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
+        sec_lbl = QLabel(f'我的收藏夹（共 {len(cols)} 个）')
+        sec_lbl.setObjectName('hanimeSectionTitle')
+        top_row.addWidget(sec_lbl)
+        top_row.addStretch(1)
+
+        new_btn = QPushButton('+ 新建收藏夹')
+        new_btn.setObjectName('hanimePrimaryBtn')
+        new_btn.clicked.connect(self._create_collection_from_page)
+        top_row.addWidget(new_btn)
+
+        rename_btn = QPushButton('重命名')
+        rename_btn.setObjectName('hanimeBtn')
+        rename_btn.clicked.connect(lambda: self._rename_active_collection(active))
+        top_row.addWidget(rename_btn)
+
+        del_btn = QPushButton('删除收藏夹')
+        del_btn.setObjectName('hanimeDangerBtn')
+        del_btn.setEnabled(active.id != DEFAULT_COLLECTION_ID)
+        del_btn.clicked.connect(lambda: self._delete_active_collection(active))
+        top_row.addWidget(del_btn)
+        tpl.addLayout(top_row)
+
+        pills_wrap = QWidget()
+        pills_lay = FlowLayout(pills_wrap, h_spacing=8, v_spacing=8)
+        for col in cols:
+            b = QPushButton(f'{col.name} ({len(col.items)})')
+            b.setObjectName('hanimePrimaryBtn' if col.id == active.id else 'hanimeChip')
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _=False, cid=col.id: self.open_collections(cid, push=False))
+            pills_lay.addWidget(b)
+        tpl.addWidget(pills_wrap)
+        self._scroll_layout.addWidget(tabs_panel)
+
+        items = list(active.items)
+        play_btn = QPushButton('▶ 顺序播放')
+        play_btn.setObjectName('hanimePrimaryBtn')
+        play_btn.setEnabled(bool(items))
+        play_btn.clicked.connect(lambda: self._start_collection_queue(active.id, start_index=0, shuffle=False, autoplay=True))
+
+        shuffle_btn = QPushButton('🔀 随机播放')
+        shuffle_btn.setObjectName('hanimeDarkBtn')
+        shuffle_btn.setEnabled(bool(items))
+        shuffle_btn.clicked.connect(lambda: self._start_collection_queue(active.id, start_index=0, shuffle=True, autoplay=True))
+
+        dl_all_btn = QPushButton('下载本收藏夹')
+        dl_all_btn.setObjectName('hanimeBtn')
+        dl_all_btn.setEnabled(bool(items))
+        dl_all_btn.clicked.connect(lambda: self._download_entire_collection(active))
+
+        clear_btn = QPushButton('清空内容')
+        clear_btn.setObjectName('hanimeDangerBtn')
+        clear_btn.setEnabled(bool(items))
+        clear_btn.clicked.connect(lambda: self._clear_active_collection(active))
+
+        self._scroll_layout.addLayout(
+            self._build_grid_hint_bar(
+                f'{active.name}（{len(items)}）',
+                [play_btn, shuffle_btn, dl_all_btn, clear_btn],
+            )
+        )
+
+        if not items:
+            empty = QLabel(
+                f'收藏夹「{active.name}」还是空的。可在首页/搜索/历史页拖拽框选点击「批量收藏…」，'
+                '或在卡片右键菜单 / 详情页中收藏视频到此收藏夹。'
+            )
+            empty.setObjectName('hanimeSub')
+            empty.setWordWrap(True)
+            self._scroll_layout.addWidget(empty)
+        else:
+            grid_wrap = QWidget()
+            grid = FlowLayout(grid_wrap, h_spacing=12, v_spacing=12)
+            total = len(items)
+            for idx, item in enumerate(items):
+                v = item.to_video()
+                card = self._make_card(
+                    v,
+                    gen,
+                    badge_text=f'#{idx + 1}',
+                    on_open=lambda _vid, cid=active.id, i=idx: self._start_collection_queue(
+                        cid, start_index=i, shuffle=False, autoplay=False
+                    ),
+                )
+                play_b = QPushButton('播放')
+                play_b.setObjectName('hanimeMiniBtn')
+                play_b.clicked.connect(
+                    lambda _=False, cid=active.id, i=idx: self._start_collection_queue(
+                        cid, start_index=i, shuffle=False, autoplay=False
+                    )
+                )
+                card.footer_layout.addWidget(play_b)
+
+                up_b = QPushButton('↑')
+                up_b.setObjectName('hanimeMiniBtn')
+                up_b.setEnabled(idx > 0)
+                up_b.setToolTip('上移')
+                up_b.clicked.connect(lambda _=False, cid=active.id, u=item.url: self._move_in_collection(cid, u, -1))
+                card.footer_layout.addWidget(up_b)
+
+                down_b = QPushButton('↓')
+                down_b.setObjectName('hanimeMiniBtn')
+                down_b.setEnabled(idx + 1 < total)
+                down_b.setToolTip('下移')
+                down_b.clicked.connect(lambda _=False, cid=active.id, u=item.url: self._move_in_collection(cid, u, 1))
+                card.footer_layout.addWidget(down_b)
+
+                dl_b = QPushButton('下载')
+                dl_b.setObjectName('hanimeMiniBtn')
+                dl_b.clicked.connect(
+                    lambda _=False, u=item.url, cn=active.name, t=card.thumb: self._fly_to_download(
+                        self._capture_widget_source(t),
+                        lambda url=u, name=cn: self._submit_urls(
+                            [url], prefer_height=None, auto_download=True, collection_name=name
+                        ),
+                    )
+                )
+                card.footer_layout.addWidget(dl_b)
+
+                rm_b = QPushButton('移出')
+                rm_b.setObjectName('hanimeMiniBtn')
+                rm_b.clicked.connect(lambda _=False, cid=active.id, u=item.url: self._remove_from_collection_one(cid, u))
+                card.footer_layout.addWidget(rm_b)
+                card.footer_layout.addStretch(1)
+                grid.addWidget(card)
+            self._scroll_layout.addWidget(grid_wrap)
+
+        self._scroll_layout.addStretch(1)
+        self._stack.setCurrentWidget(self._scroll)
+        self._on_selection_changed()
+
+    def _start_collection_queue(
+        self, col_id: str, *, start_index: int = 0, shuffle: bool = False, autoplay: bool = True
+    ) -> None:
+        col = self.library.get_collection(col_id)
+        if col is None or not col.items:
+            return
+        first = self._queue.start(
+            col.items,
+            kind='collection',
+            source_id=col.id,
+            label=f'收藏夹「{col.name}」',
+            start_index=start_index,
+            shuffle=shuffle,
+        )
+        if first is None:
+            return
+        self.open_detail(first.url, title=first.title, push=True, playlist_mode=True, autoplay=autoplay)
+
+    def _create_collection_from_page(self) -> None:
+        col = self._prompt_new_collection()
+        if col is not None:
+            self.context.ui.notify(f'已创建收藏夹「{col.name}」', 'ok')
+            self.open_collections(col.id, push=False)
+
+    def _rename_active_collection(self, col: Collection) -> None:
+        new_name, ok = QInputDialog.getText(self, '重命名收藏夹', '请输入新的收藏夹名称：', text=col.name)
+        if not ok or not new_name.strip() or new_name.strip() == col.name:
+            return
+        try:
+            updated = self.library.rename_collection(col.id, new_name.strip())
+            self.context.ui.notify(f'已重命名为「{updated.name}」', 'ok')
+            self.open_collections(col.id, push=False)
+        except ValueError as e:
+            self.context.ui.notify(str(e), 'error')
+
+    def _delete_active_collection(self, col: Collection) -> None:
+        if col.id == DEFAULT_COLLECTION_ID:
+            return
+        if not self.context.ui.confirm('删除收藏夹', f'确定要删除收藏夹「{col.name}」及其中的 {len(col.items)} 条记录吗？', ok='删除', danger=True):
+            return
+        try:
+            self.library.delete_collection(col.id)
+            self._refresh_nav_counts()
+            self.context.ui.notify(f'已删除收藏夹「{col.name}」', 'info')
+            self.open_collections(DEFAULT_COLLECTION_ID, push=False)
+        except ValueError as e:
+            self.context.ui.notify(str(e), 'error')
+
+    def _move_in_collection(self, col_id: str, url: str, delta: int) -> None:
+        if self.library.move_in_collection(col_id, url, delta):
+            self.open_collections(col_id, push=False)
+
+    def _remove_from_collection_one(self, col_id: str, url: str) -> None:
+        self.library.remove_from_collection(col_id, [url])
+        self._refresh_nav_counts()
+        self.open_collections(col_id, push=False)
+
+    def _clear_active_collection(self, col: Collection) -> None:
+        if not col.items:
+            return
+        if self.context.ui.confirm('清空收藏夹', f'确定要清空收藏夹「{col.name}」中的全部视频吗？', ok='清空', danger=True):
+            self.library.clear_collection(col.id)
+            self._refresh_nav_counts()
+            self.open_collections(col.id, push=False)
+
+    def _download_entire_collection(self, col: Collection) -> None:
+        if not col.items:
+            return
+        urls = [it.url for it in col.items if it.url]
+        sources = self._capture_cards_sources(self._selector.cards())
+
+        def _commit() -> None:
+            added = self._submit_urls(urls, prefer_height=None, auto_download=True, collection_name=col.name)
+            if added > 0:
+                self.context.ui.notify(f'已将收藏夹「{col.name}」的 {added} 个视频加入下载队列', 'ok')
+
+        self._fly_to_download(sources, _commit)
+
+    # ------------------------------------------------------------ 管理与独立存储视图
+
+    def _target_download_path(self) -> str:
+        base = str(getattr(self.context.tasks, 'download_dir', '') or '').strip()
+        sub = self._resolve_download_subfolder()
+        if base and sub:
+            return os.path.join(base, sub)
+        return base or (sub or '')
+
+    def _render_manage(self) -> None:
+        self._refresh_nav_counts()
+        self._clear_scroll()
+        self._batch_bar.hide()
+
+        title = QLabel('管理与存储设置')
+        title.setObjectName('hanimePageTitle')
+        self._scroll_layout.addWidget(title)
+
+        # 1. 独立下载目录管理
+        dl_panel = QFrame()
+        dl_panel.setObjectName('hanimePanel')
+        dl_lay = QVBoxLayout(dl_panel)
+        dl_lay.setContentsMargins(18, 16, 18, 16)
+        dl_lay.setSpacing(10)
+
+        dl_title = QLabel('独立下载存储目录')
+        dl_title.setObjectName('hanimeSectionTitle')
+        dl_lay.addWidget(dl_title)
+
+        sep_chk = QCheckBox('将 Hanime 下载的视频独立存放在单独子目录中（默认：hanime）')
+        sep_chk.setChecked(self._separate_dl_dir)
+        dl_lay.addWidget(sep_chk)
+
+        sub_row = QHBoxLayout()
+        sub_row.setSpacing(8)
+        sub_lbl = QLabel('子目录名：')
+        sub_lbl.setObjectName('hanimeSub')
+        sub_row.addWidget(sub_lbl)
+
+        sub_input = QLineEdit(self._dl_subfolder)
+        sub_input.setObjectName('hanimeSearchInput')
+        sub_input.setMaximumWidth(240)
+        sub_input.setPlaceholderText('hanime')
+        sub_row.addWidget(sub_input)
+        sub_row.addStretch(1)
+        dl_lay.addLayout(sub_row)
+
+        col_sub_chk = QCheckBox('从收藏夹下载时按收藏夹名称再分一层子目录（如 hanime/精选）')
+        col_sub_chk.setChecked(self._collection_subfolder)
+        dl_lay.addWidget(col_sub_chk)
+
+        path_lbl = QLabel(f'当前存储路径：{self._target_download_path() or "（跟随宿主下载目录）"}')
+        path_lbl.setObjectName('hanimeMeta')
+        path_lbl.setWordWrap(True)
+        dl_lay.addWidget(path_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        save_dl_btn = QPushButton('保存目录设置')
+        save_dl_btn.setObjectName('hanimePrimaryBtn')
+
+        def _save_dl_settings() -> None:
+            self._separate_dl_dir = sep_chk.isChecked()
+            clean_sub = sub_input.text().strip().replace('\\', '/').strip('/') or 'hanime'
+            self._dl_subfolder = clean_sub
+            self._collection_subfolder = col_sub_chk.isChecked()
+            self._save_prefs(
+                separate_download_dir=self._separate_dl_dir,
+                download_subfolder=self._dl_subfolder,
+                collection_subfolder=self._collection_subfolder,
+            )
+            sub_input.setText(self._dl_subfolder)
+            path_lbl.setText(f'当前存储路径：{self._target_download_path() or "（跟随宿主下载目录）"}')
+            self.context.ui.notify('下载目录设置已保存', 'ok')
+
+        save_dl_btn.clicked.connect(_save_dl_settings)
+        btn_row.addWidget(save_dl_btn)
+
+        open_dir_btn = QPushButton('打开下载目录')
+        open_dir_btn.setObjectName('hanimeBtn')
+        open_dir_btn.clicked.connect(self._open_hanime_download_dir)
+        btn_row.addWidget(open_dir_btn)
+        btn_row.addStretch(1)
+        dl_lay.addLayout(btn_row)
+        self._scroll_layout.addWidget(dl_panel)
+
+        # 2. 本地收藏夹与备份管理
+        fav_panel = QFrame()
+        fav_panel.setObjectName('hanimePanel')
+        fl = QVBoxLayout(fav_panel)
+        fl.setContentsMargins(18, 16, 18, 16)
+        fl.setSpacing(10)
+
+        fav_title = QLabel('收藏夹与数据备份')
+        fav_title.setObjectName('hanimeSectionTitle')
+        fl.addWidget(fav_title)
+
+        cols = self.library.collections()
+        stats = QLabel(
+            f'自定义收藏夹：{len(cols)} 个（共收藏 {self.library.total_favorites_count()} 个视频） · '
+            f'观看列表：{self.library.watchlist_count()} 个 · '
+            f'历史记录：{len(self.library.history())} 条'
+        )
+        stats.setObjectName('hanimeSub')
+        stats.setWordWrap(True)
+        fl.addWidget(stats)
+
+        fav_btns = QHBoxLayout()
+        fav_btns.setSpacing(8)
+        manage_cols_btn = QPushButton('打开收藏夹')
+        manage_cols_btn.setObjectName('hanimeBtn')
+        manage_cols_btn.clicked.connect(lambda: self.open_collections(push=True))
+        fav_btns.addWidget(manage_cols_btn)
+
+        new_col_btn = QPushButton('+ 新建收藏夹')
+        new_col_btn.setObjectName('hanimeBtn')
+        new_col_btn.clicked.connect(lambda: (self._prompt_new_collection(), self._render_manage()))
+        fav_btns.addWidget(new_col_btn)
+
+        exp_btn = QPushButton('导出备份 (JSON)…')
+        exp_btn.setObjectName('hanimeBtn')
+        exp_btn.clicked.connect(self._export_library_backup)
+        fav_btns.addWidget(exp_btn)
+
+        imp_btn = QPushButton('导入备份 (JSON)…')
+        imp_btn.setObjectName('hanimeBtn')
+        imp_btn.clicked.connect(self._import_library_backup)
+        fav_btns.addWidget(imp_btn)
+        fav_btns.addStretch(1)
+        fl.addLayout(fav_btns)
+        self._scroll_layout.addWidget(fav_panel)
+
+        # 3. 缓存与会话维护
+        maint_panel = QFrame()
+        maint_panel.setObjectName('hanimePanel')
+        ml = QVBoxLayout(maint_panel)
+        ml.setContentsMargins(18, 16, 18, 16)
+        ml.setSpacing(10)
+
+        m_title = QLabel('缓存与会话管理')
+        m_title.setObjectName('hanimeSectionTitle')
+        ml.addWidget(m_title)
+
+        m_row = QHBoxLayout()
+        m_row.setSpacing(8)
+        clr_cache = QPushButton('清理页面内存缓存')
+        clr_cache.setObjectName('hanimeBtn')
+        clr_cache.clicked.connect(lambda: (self.client.clear_cache(), self.context.ui.notify('已清理页面内存缓存', 'ok')))
+        m_row.addWidget(clr_cache)
+
+        clr_hist = QPushButton('清空观看历史')
+        clr_hist.setObjectName('hanimeDangerBtn')
+        clr_hist.clicked.connect(lambda: (self._clear_history(), self._render_manage()))
+        m_row.addWidget(clr_hist)
+
+        clr_sess = QPushButton('清除站点验证会话')
+        clr_sess.setObjectName('hanimeDangerBtn')
+        clr_sess.clicked.connect(self._clear_site_session)
+        m_row.addWidget(clr_sess)
+        m_row.addStretch(1)
+        ml.addLayout(m_row)
+        self._scroll_layout.addWidget(maint_panel)
+
+        self._scroll_layout.addStretch(1)
+        self._stack.setCurrentWidget(self._scroll)
+
+    def _open_hanime_download_dir(self) -> None:
+        target = self._target_download_path()
+        if not target:
+            self.context.ui.notify('无法获取宿主下载目录', 'info')
+            return
+        try:
+            Path(target).mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            self.context.ui.notify(f'创建下载目录失败：{e}', 'error')
+            return
+        self.context.ui.open_external(target)
+
+    def _export_library_backup(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self, '导出 Hanime 收藏与观看列表备份', 'hanime-backup.json', 'JSON 文件 (*.json)'
+        )
+        if not path:
+            return
+        try:
+            data = self.library.export_backup()
+            Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+            self.context.ui.notify('备份已导出', 'ok')
+        except OSError as e:
+            self.context.ui.notify(f'导出失败：{e}', 'error')
+
+    def _import_library_backup(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, '导入 Hanime 收藏与观看列表备份', '', 'JSON 文件 (*.json)'
+        )
+        if not path:
+            return
+        try:
+            data = json.loads(Path(path).read_text(encoding='utf-8'))
+            fav_n, wl_n = self.library.import_backup(data)
+            self._refresh_nav_counts()
+            self.context.ui.notify(f'导入完成：新增收藏 {fav_n} 条、观看列表 {wl_n} 条', 'ok')
+            self._render_manage()
+        except Exception as e:  # noqa: BLE001
+            self.context.ui.notify(f'导入失败：{e}', 'error')
+
+    def _clear_site_session(self) -> None:
+        if not self.client.has_session:
+            self.context.ui.notify('当前没有已保存的站点验证会话', 'info')
+            return
+        if self.context.ui.confirm('清除验证会话', '清除后下次访问 Hanime1 需要重新完成浏览器验证，确定继续吗？', ok='清除', danger=True):
+            self.client.clear_session()
+            self._refresh_status_badge()
+            self.context.ui.notify('已清除站点验证会话', 'info')
 
     # ------------------------------------------------------------ 历史记录视图
 
@@ -1658,20 +2374,59 @@ class HanimePage(QWidget):
         self._clear_scroll()
         self._current_detail = detail
 
-        prev_item, next_item, wl_idx, wl_total = self.library.adjacent_in_watchlist(detail.page_url)
-        in_playlist_ctx = wl_idx >= 0
+        # 绑定统一播放队列（支持观看列表与任意自定义收藏夹的顺序/随机播放）
+        queue_active = False
+        if route.playlist_mode and self._queue.is_active() and self._queue.sync_current(detail.page_url):
+            queue_active = True
+        else:
+            wl_idx = self.library.watchlist_index(detail.page_url)
+            if wl_idx >= 0:
+                self._queue.start(
+                    self.library.watchlist(),
+                    kind='watchlist',
+                    source_id='watchlist',
+                    label='观看列表',
+                    start_index=wl_idx,
+                    shuffle=self._queue.shuffle if self._queue.kind == 'watchlist' else False,
+                )
+                queue_active = True
+            elif not route.playlist_mode:
+                self._queue.clear()
 
-        # 观看列表连播状态条
-        if in_playlist_ctx:
+        # 队列播放控制条（观看列表 / 收藏夹）
+        if queue_active:
+            q_idx, q_total = self._queue.position_info()
             pl_bar = QFrame()
             pl_bar.setObjectName('hanimePanel')
             pll = QHBoxLayout(pl_bar)
             pll.setContentsMargins(14, 8, 14, 8)
             pll.setSpacing(10)
 
-            pl_lbl = QLabel(f'观看列表 · 第 {wl_idx + 1} / {wl_total} 个')
+            mode_tag = '随机' if self._queue.shuffle else '顺序'
+            pl_lbl = QLabel(f'{self._queue.label}（{mode_tag}） · 第 {q_idx + 1} / {q_total} 个')
             pl_lbl.setObjectName('hanimeCardTitle')
             pll.addWidget(pl_lbl)
+
+            shuffle_btn = QPushButton('🔀 随机播放')
+            shuffle_btn.setObjectName('hanimeBtn')
+            shuffle_btn.setCheckable(True)
+            shuffle_btn.setChecked(self._queue.shuffle)
+
+            def _toggle_queue_shuffle(checked: bool, lbl=pl_lbl) -> None:
+                self._queue.set_shuffle(checked)
+                ni, nt = self._queue.position_info()
+                tag = '随机' if self._queue.shuffle else '顺序'
+                if _widget_alive(lbl):
+                    lbl.setText(f'{self._queue.label}（{tag}） · 第 {ni + 1} / {nt} 个')
+                prev_b.setEnabled(self._queue.has_prev())
+                next_b.setEnabled(self._queue.has_next())
+                self._player.set_playlist_nav(
+                    visible=True, has_prev=self._queue.has_prev(), has_next=self._queue.has_next()
+                )
+                self.context.ui.notify('已切换为随机播放' if checked else '已切换为顺序播放', 'info')
+
+            shuffle_btn.toggled.connect(_toggle_queue_shuffle)
+            pll.addWidget(shuffle_btn)
 
             auto_chk = QCheckBox('播完自动播放下一个')
             auto_chk.setChecked(self._auto_advance)
@@ -1681,13 +2436,13 @@ class HanimePage(QWidget):
 
             prev_b = QPushButton('⏮ 上一个')
             prev_b.setObjectName('hanimeBtn')
-            prev_b.setEnabled(prev_item is not None)
+            prev_b.setEnabled(self._queue.has_prev())
             prev_b.clicked.connect(self._play_prev_in_watchlist)
             pll.addWidget(prev_b)
 
             next_b = QPushButton('下一个 ⏭')
             next_b.setObjectName('hanimeBtn')
-            next_b.setEnabled(next_item is not None)
+            next_b.setEnabled(self._queue.has_next())
             next_b.clicked.connect(self._play_next_in_watchlist)
             pll.addWidget(next_b)
 
@@ -1695,9 +2450,9 @@ class HanimePage(QWidget):
 
         # 内置播放器挂载到详情页顶部
         self._player.set_playlist_nav(
-            visible=in_playlist_ctx,
-            has_prev=prev_item is not None,
-            has_next=next_item is not None,
+            visible=queue_active,
+            has_prev=self._queue.has_prev() if queue_active else False,
+            has_next=self._queue.has_next() if queue_active else False,
         )
         self._scroll_layout.addWidget(self._player)
         self._player.show()
@@ -1771,6 +2526,15 @@ class HanimePage(QWidget):
             lambda _=False, d=detail, b=wl_toggle, p=poster: self._toggle_detail_watchlist(d, b, source_widget=p)
         )
         quick_row.addWidget(wl_toggle)
+
+        fav_cols = self.library.collections_containing(detail.page_url)
+        fav_btn = QPushButton(f'★ 已收藏 ({len(fav_cols)})' if fav_cols else '☆ 收藏到…')
+        fav_btn.setObjectName('hanimeBtn')
+        fav_btn.setCursor(Qt.PointingHandCursor)
+        fav_btn.clicked.connect(
+            lambda _=False, d=detail, b=fav_btn, p=poster: self._open_detail_fav_menu(d, b, poster=p)
+        )
+        quick_row.addWidget(fav_btn)
 
         open_orig = QPushButton('在浏览器打开原页面')
         open_orig.setObjectName('hanimeBtn')
@@ -1890,27 +2654,56 @@ class HanimePage(QWidget):
                 self._current_detail.page_url, pos, dur, quality=src.label if src else ''
             )
 
+    def _open_detail_fav_menu(self, detail: parse.HanimeDetail, btn: QPushButton, *, poster: QWidget) -> None:
+        menu = QMenu(self)
+        containing = {c.id for c in self.library.collections_containing(detail.page_url)}
+
+        def _refresh_btn() -> None:
+            if _widget_alive(btn):
+                n = len(self.library.collections_containing(detail.page_url))
+                btn.setText(f'★ 已收藏 ({n})' if n else '☆ 收藏到…')
+
+        for col in self.library.collections():
+            mark = '✓ ' if col.id in containing else ''
+            menu.addAction(
+                f'{mark}{col.name} ({len(col.items)})',
+                lambda cid=col.id, in_c=(col.id in containing): (
+                    self._toggle_video_in_collection(cid, detail, currently_in=in_c, source_widget=poster),
+                    _refresh_btn(),
+                ),
+            )
+        menu.addSeparator()
+        menu.addAction(
+            '+ 新建收藏夹并收藏…',
+            lambda: (
+                self._create_collection_and_add([detail], self._capture_widget_source(poster)),
+                _refresh_btn(),
+            ),
+        )
+        menu.exec(btn.mapToGlobal(QPoint(0, btn.height())))
+
     def _on_player_finished(self) -> None:
         if self._current_detail is None or not self._auto_advance:
             return
-        _, next_item, wl_idx, _ = self.library.adjacent_in_watchlist(self._current_detail.page_url)
-        if wl_idx >= 0 and next_item is not None:
-            self.context.ui.notify(f'即将播放下一项：{next_item.title}', 'info')
-            self.open_detail(next_item.url, title=next_item.title, push=True, playlist_mode=True, autoplay=True)
+        if self._queue.is_active():
+            next_item = self._queue.step_next()
+            if next_item is not None:
+                self.context.ui.notify(f'即将播放下一项：{next_item.title}', 'info')
+                self.open_detail(next_item.url, title=next_item.title, push=True, playlist_mode=True, autoplay=True)
 
     def _play_prev_in_watchlist(self) -> None:
-        if self._current_detail is None:
+        if self._current_detail is None or not self._queue.is_active():
             return
-        prev_item, _, _, _ = self.library.adjacent_in_watchlist(self._current_detail.page_url)
+        prev_item = self._queue.step_prev()
         if prev_item is not None:
-            self.open_detail(prev_item.url, title=prev_item.title, push=True, playlist_mode=True)
+            self.open_detail(prev_item.url, title=prev_item.title, push=True, playlist_mode=True, autoplay=True)
 
     def _play_next_in_watchlist(self) -> None:
-        if self._current_detail is None:
+        if self._current_detail is None or not self._queue.is_active():
             return
-        _, next_item, _, _ = self.library.adjacent_in_watchlist(self._current_detail.page_url)
+        next_item = self._queue.step_next()
         if next_item is not None:
-            self.open_detail(next_item.url, title=next_item.title, push=True, playlist_mode=True)
+            self.open_detail(next_item.url, title=next_item.title, push=True, playlist_mode=True, autoplay=True)
 
     # ------------------------------------------------------------ 外部打开 / 下载
 
@@ -1932,7 +2725,14 @@ class HanimePage(QWidget):
     ) -> None:
         height = source.height if source.height > 0 else None
         sources = self._capture_widget_source(source_widget) if source_widget is not None else []
+        col_name = ''
+        if self._queue.is_active() and self._queue.kind == 'collection':
+            col = self.library.get_collection(self._queue.source_id)
+            if col is not None:
+                col_name = col.name
         self._fly_to_download(
             sources,
-            lambda: self.context.tasks.add_url(page_url, prefer_height=height, auto_download=auto_download),
+            lambda: self._submit_urls(
+                [page_url], prefer_height=height, auto_download=auto_download, collection_name=col_name
+            ),
         )
