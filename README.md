@@ -67,7 +67,7 @@
 | 兼容宿主 | 个人 fork `AndyYang12345/link-downloader` 的 **`main`（插件版）分支** |
 | 宿主插件 API | `api_version = 1` |
 | 插件清单最低宿主版本 | `min_host_version = 2.8.1` |
-| 开发和测试时的宿主代码基线 | `a4f881f`；`main` 之后只有分支与文档调整（`26a40e0`） |
+| 开发和测试时的宿主代码基线 | `v2.8.1-plugin.4`（含 `tasks.add_urls`、`subfolder` 与 `download_dir`） |
 | 插件包版本 | `0.3.0` |
 
 宿主需要具备插件宿主功能：设置里的「插件」页、侧栏插件页面、插件提取器注册和 `tasks.add_url` / `web.capture_site` API。原作者上游版和无插件版 `linux-port` 没有这些功能，不能使用本插件。
@@ -94,7 +94,7 @@
 ## 快速使用
 
 1. **准备宿主**：使用本 fork 的 link-downloader 插件版 `main` 分支。按[宿主 README](https://github.com/AndyYang12345/link-downloader/blob/main/README.md)安装依赖并启动（`./安装依赖.sh`、`./启动.sh`）。
-2. **下载插件包**：到 [v0.1.0 发布页](https://github.com/AndyYang12345/hanime-plugin/releases/tag/v0.1.0) 下载 `hanime-0.1.0.zip`。
+2. **下载插件包**：到 [v0.3.0 发布页](https://github.com/AndyYang12345/hanime-plugin/releases/tag/v0.3.0) 下载 `hanime-0.3.0.zip`。
 3. **安装**：在 link-downloader 中打开「设置 → 插件 → 安装插件…」，选择 zip。
 4. **启用并重启**：在插件列表中启用 **Hanime**，重启宿主（启停都在重启后生效）。
 5. **完成验证**：打开侧栏「插件 → Hanime」，确认 18+ 提示；点击「打开浏览器完成验证」，在打开的 Chrome 窗口里通过 `hanime1.me` 的 Cloudflare 验证。**正常关闭这个浏览器窗口**后，宿主会自动读取并保存会话。
@@ -110,7 +110,7 @@
 git clone https://github.com/AndyYang12345/hanime-plugin.git
 cd hanime-plugin
 python3 build.py
-# 生成 dist/hanime-0.1.0.zip
+# 生成 dist/hanime-0.3.0.zip
 ```
 
 把生成的 zip 按「快速使用」里的步骤安装即可。GitHub Releases 上的包是**我个人维护并由本仓库发布的版本**，不是官方发行版。
@@ -160,7 +160,7 @@ cd hanime-plugin
 - **需要人工过 Cloudflare**：没有自动绕过；Cloudflare 升级验证流程后需要更新插件。
 - **浏览器验证**：验证窗口用普通 Chromium 窗口完成验证；目前主要验证 Chrome，Edge 等其他浏览器可能可用但未系统验证。验证后必须正常关闭窗口，强制结束进程可能丢失尚未写盘的 Cookie。
 - **网络与代理**：宿主设置里的代理会同时用于验证窗口和插件请求；代理格式、地区/网络环境变化可能影响站点访问。
-- **内置播放器依赖系统 `libmpv`**：内置播放通过 `ctypes` 调用系统 `libmpv.so.2`（Ubuntu/Debian 可通过 `sudo apt install libmpv2` 安装）；若环境缺少 `libmpv` 或在 Wayland 下无法用 `wid` 嵌入，可点「外部播放」使用系统播放器，且视频直链有有效期，失效后需重新解析。
+- **内置播放器依赖系统 `libmpv`**：内置播放通过 `ctypes` 调用系统 `libmpv.so.2` 结合 `QOpenGLWidget` Render API 渲染（Ubuntu/Debian 可通过 `sudo apt install libmpv2` 安装）；若环境缺少 `libmpv`，可点「外部播放」使用系统播放器，且视频直链有有效期，失效后需重新解析。
 - **非官方项目**：这不是原作者发布或背书的插件，使用中遇到的问题与风险由使用者和本插件维护者承担。
 
 ## 许可与署名
