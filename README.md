@@ -67,8 +67,8 @@
 | 兼容宿主 | 个人 fork `AndyYang12345/link-downloader` 的 **`main`（插件版）分支** |
 | 宿主插件 API | `api_version = 1` |
 | 插件清单最低宿主版本 | `min_host_version = 2.8.1` |
-| 开发和测试时的宿主代码基线 | `v2.8.1-plugin.4`（含 `tasks.add_urls`、`subfolder` 与 `download_dir`） |
-| 插件包版本 | `0.3.0` |
+| 开发和测试时的宿主代码基线 | `v2.8.1-plugin.5`（Linux 桌面版 + Android 插件版，含 `tasks.add_urls`、`subfolder`、`web.fetch` 与跨端媒体源协议） |
+| 插件包版本 | `0.4.0`（桌面与 Android 通用包） |
 
 宿主需要具备插件宿主功能：设置里的「插件」页、侧栏插件页面、插件提取器注册和 `tasks.add_url` / `web.capture_site` API。原作者上游版和无插件版 `linux-port` 没有这些功能，不能使用本插件。
 
@@ -93,8 +93,8 @@
 
 ## 快速使用
 
-1. **准备宿主**：使用本 fork 的 link-downloader 插件版 `main` 分支。按[宿主 README](https://github.com/AndyYang12345/link-downloader/blob/main/README.md)安装依赖并启动（`./安装依赖.sh`、`./启动.sh`）。
-2. **下载插件包**：到 [v0.3.0 发布页](https://github.com/AndyYang12345/hanime-plugin/releases/tag/v0.3.0) 下载 `hanime-0.3.0.zip`。
+1. **准备宿主**：使用本 fork 的 link-downloader 插件版 **`v2.8.1-plugin.5`** 及以上（Linux 桌面版或 Android 插件版 APK `com.videodl.plugin`）。
+2. **下载插件包**：到 [v0.4.0 发布页](https://github.com/AndyYang12345/hanime-plugin/releases/tag/v0.4.0) 下载 `hanime-0.4.0.zip`（桌面与手机共用同一个 zip）。
 3. **安装**：在 link-downloader 中打开「设置 → 插件 → 安装插件…」，选择 zip。
 4. **启用并重启**：在插件列表中启用 **Hanime**，重启宿主（启停都在重启后生效）。
 5. **完成验证**：打开侧栏「插件 → Hanime」，确认 18+ 提示；点击「打开浏览器完成验证」，在打开的 Chrome 窗口里通过 `hanime1.me` 的 Cloudflare 验证。**正常关闭这个浏览器窗口**后，宿主会自动读取并保存会话。
@@ -110,7 +110,7 @@
 git clone https://github.com/AndyYang12345/hanime-plugin.git
 cd hanime-plugin
 python3 build.py
-# 生成 dist/hanime-0.3.0.zip
+# 生成 dist/hanime-0.4.0.zip
 ```
 
 把生成的 zip 按「快速使用」里的步骤安装即可。GitHub Releases 上的包是**我个人维护并由本仓库发布的版本**，不是官方发行版。
