@@ -70,6 +70,7 @@ class _Route:
     target: str = ''
     title: str = ''
     playlist_mode: bool = False
+    autoplay: bool = False
 
 
 class HanimePage(QWidget):
@@ -93,6 +94,7 @@ class HanimePage(QWidget):
         self._history: list[_Route] = []
         self._current_route = _Route('home')
         self._current_detail: parse.HanimeDetail | None = None
+        self._sel_mode_btn: QPushButton | None = None
         self._img_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='hanime-img')
         self._closed = False
         self._theme_tokens: dict[str, Any] = {}
@@ -684,6 +686,13 @@ class HanimePage(QWidget):
         super().showEvent(event)
         self._position_batch_bar()
 
+    def keyPressEvent(self, event) -> None:
+        if self._current_route.kind == 'detail' and not isinstance(self.focusWidget(), QLineEdit):
+            if self._player.handle_key_event(event):
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
     def _position_batch_bar(self) -> None:
         if not hasattr(self, '_batch_bar') or not _widget_alive(self._batch_bar):
             return
@@ -701,16 +710,22 @@ class HanimePage(QWidget):
 
     def _on_selection_changed(self) -> None:
         count = self._selector.selected_count()
-        show = count > 0 or self._selector.selection_mode()
+        mode_on = self._selector.selection_mode()
+        if self._sel_mode_btn is not None and _widget_alive(self._sel_mode_btn):
+            self._sel_mode_btn.blockSignals(True)
+            self._sel_mode_btn.setChecked(mode_on)
+            self._sel_mode_btn.setText('退出多选' if mode_on else '多选')
+            self._sel_mode_btn.blockSignals(False)
+        show = count > 0 or mode_on
         visible = show and self._current_route.kind in ('home', 'search', 'watchlist', 'history')
         self._batch_bar.setVisible(visible)
         if visible:
             self._position_batch_bar()
             self._batch_bar.raise_()
         if count > 0:
-            self._batch_label.setText(f'已选中 {count} 个视频')
+            self._batch_label.setText(f'已选中 {count} 个视频（可继续点击卡片增删选）')
         else:
-            self._batch_label.setText('批量选择模式（可鼠标左键拖拽框选或点击卡片）')
+            self._batch_label.setText('多选模式（点击视频卡片逐个选中，或按住左键拖拽框选）')
 
         has_sel = count > 0
         self.batch_download_btn.setEnabled(has_sel)
@@ -865,6 +880,7 @@ class HanimePage(QWidget):
 
     def _clear_scroll(self) -> None:
         self._detach_player()
+        self._sel_mode_btn = None
         self._selector.reset_cards()
         while self._scroll_layout.count():
             item = self._scroll_layout.takeAt(0)
@@ -935,11 +951,12 @@ class HanimePage(QWidget):
         push: bool = True,
         use_cache: bool = True,
         playlist_mode: bool = False,
+        autoplay: bool = False,
     ) -> None:
         if not self._adult_ok:
             return
         self._open_route(
-            _Route('detail', url, title, playlist_mode=playlist_mode),
+            _Route('detail', url, title, playlist_mode=playlist_mode, autoplay=autoplay),
             push=push,
             use_cache=use_cache,
         )
@@ -1044,7 +1061,15 @@ class HanimePage(QWidget):
 
     # ------------------------------------------------------------ 异步图片加载
 
-    def _load_image_async(self, url: str, target_label: QLabel, size: QSize, gen: int) -> None:
+    def _load_image_async(
+        self,
+        url: str,
+        target_label: QLabel,
+        size: QSize,
+        gen: int,
+        *,
+        on_loaded: Callable[[QPixmap], None] | None = None,
+    ) -> None:
         if not url:
             target_label.setText('无封面')
             return
@@ -1070,6 +1095,8 @@ class HanimePage(QWidget):
                     cropped = scaled.copy(x, y, min(size.width(), scaled.width()), min(size.height(), scaled.height()))
                     target_label.setText('')
                     target_label.setPixmap(cropped)
+                    if on_loaded is not None:
+                        on_loaded(pix)
                 else:
                     target_label.setText('封面不可用')
 
@@ -1160,16 +1187,17 @@ class HanimePage(QWidget):
         title.setObjectName('hanimePageTitle')
         hdr.addWidget(title)
 
-        tip = QLabel('按住鼠标左键拖拽可框选多个视频，批量下载或加入观看列表')
+        tip = QLabel('单击进入播放；按住鼠标左键拖拽可框选，或点「多选」逐个勾选')
         tip.setObjectName('hanimeMeta')
         hdr.addWidget(tip)
         hdr.addStretch(1)
 
-        sel_toggle = QPushButton('批量选择')
+        sel_toggle = QPushButton('退出多选' if self._selector.selection_mode() else '多选')
         sel_toggle.setObjectName('hanimeBtn')
         sel_toggle.setCheckable(True)
         sel_toggle.setChecked(self._selector.selection_mode())
         sel_toggle.toggled.connect(self._toggle_selection_mode)
+        self._sel_mode_btn = sel_toggle
         hdr.addWidget(sel_toggle)
 
         for b in (extra_buttons or ()):
@@ -1535,7 +1563,7 @@ class HanimePage(QWidget):
         if not items:
             return
         first = items[0]
-        self.open_detail(first.url, title=first.title, push=True, playlist_mode=True)
+        self.open_detail(first.url, title=first.title, push=True, playlist_mode=True, autoplay=True)
 
     def _move_watchlist(self, url: str, delta: int) -> None:
         if self.library.move_watchlist_item(url, delta):
@@ -1688,7 +1716,7 @@ class HanimePage(QWidget):
             proxy=self.client.proxy,
             prefer_quality=prefer_q,
             start_sec=start_sec,
-            autoplay=True,
+            autoplay=route.autoplay,
         )
         self.library.record_history(
             detail,
@@ -1709,7 +1737,13 @@ class HanimePage(QWidget):
         poster.setAlignment(Qt.AlignCenter)
         poster.setFixedSize(220, 126)
         hl.addWidget(poster, 0, Qt.AlignTop)
-        self._load_image_async(detail.poster, poster, QSize(220, 126), gen)
+        self._load_image_async(
+            detail.poster,
+            poster,
+            QSize(220, 126),
+            gen,
+            on_loaded=self._player.set_poster_pixmap,
+        )
 
         right = QVBoxLayout()
         right.setSpacing(10)
@@ -1862,7 +1896,7 @@ class HanimePage(QWidget):
         _, next_item, wl_idx, _ = self.library.adjacent_in_watchlist(self._current_detail.page_url)
         if wl_idx >= 0 and next_item is not None:
             self.context.ui.notify(f'即将播放下一项：{next_item.title}', 'info')
-            self.open_detail(next_item.url, title=next_item.title, push=True, playlist_mode=True)
+            self.open_detail(next_item.url, title=next_item.title, push=True, playlist_mode=True, autoplay=True)
 
     def _play_prev_in_watchlist(self) -> None:
         if self._current_detail is None:

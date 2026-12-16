@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QKeyEvent, QPalette
+from PySide6.QtGui import QColor, QKeyEvent, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QSlider,
+    QStackedWidget,
     QStyle,
     QVBoxLayout,
     QWidget,
@@ -223,7 +224,7 @@ class MpvBackend:
         self._set_flag('mute', muted)
 
     def set_speed(self, speed: float) -> None:
-        self._set_double('speed', max(0.25, min(4.0, float(speed))))
+        self._set_double('speed', max(0.25, min(10.0, float(speed))))
 
     def poll_state(self) -> PlayerState:
         if not self._ctx:
@@ -267,13 +268,14 @@ class _ClickSlider(QSlider):
 
 
 class _VideoSurface(QWidget):
-    """承载 libmpv 渲染的原生黑色画布。"""
+    """承载 libmpv 渲染的原生黑色画布（区分单击暂停与双击全屏）。"""
 
     clicked = Signal()
     double_clicked = Signal()
 
-    def __init__(self, parent: QWidget | None = None):
+    def __init__(self, key_handler: Callable[[QKeyEvent], bool], parent: QWidget | None = None):
         super().__init__(parent)
+        self._key_handler = key_handler
         self.setAttribute(Qt.WA_DontCreateNativeAncestors)
         self.setAttribute(Qt.WA_NativeWindow)
         self.setAutoFillBackground(True)
@@ -283,16 +285,86 @@ class _VideoSurface(QWidget):
         self.setMinimumHeight(360)
         self.setFocusPolicy(Qt.StrongFocus)
 
+        # 单击延迟 220ms 触发，若期间收到双击则取消单击，避免双击全屏时误暂停
+        self._click_timer = QTimer(self)
+        self._click_timer.setSingleShot(True)
+        self._click_timer.setInterval(220)
+        self._click_timer.timeout.connect(self.clicked.emit)
+
     def mousePressEvent(self, event) -> None:
         self.setFocus()
         if event.button() == Qt.LeftButton:
-            self.clicked.emit()
+            self._click_timer.start()
         super().mousePressEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
+            self._click_timer.stop()
             self.double_clicked.emit()
         super().mouseDoubleClickEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if self._key_handler(event):
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+class _ReadyCover(QWidget):
+    """进入详情页后未点击播放前的封面等待视图（点击画面或按钮才开始加载播放）。"""
+
+    play_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setMinimumHeight(360)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAutoFillBackground(True)
+        pal = self.palette()
+        pal.setColor(QPalette.Window, QColor('#121212'))
+        self.setPalette(pal)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(10)
+        lay.setAlignment(Qt.AlignCenter)
+
+        self._poster = QLabel('')
+        self._poster.setAlignment(Qt.AlignCenter)
+        self._poster.setMaximumHeight(240)
+        self._poster.hide()
+        lay.addWidget(self._poster, 0, Qt.AlignCenter)
+
+        self._btn = QPushButton('▶  点击开始播放')
+        self._btn.setObjectName('hanimePrimaryBtn')
+        self._btn.setMinimumSize(176, 42)
+        self._btn.setCursor(Qt.PointingHandCursor)
+        self._btn.clicked.connect(self.play_requested.emit)
+        lay.addWidget(self._btn, 0, Qt.AlignCenter)
+
+        self._hint = QLabel('单击画面暂停/播放 · 双击全屏 · Alt+数字切整数倍速')
+        self._hint.setStyleSheet('color: #c8c6be; font-size: 12px; background: transparent;')
+        self._hint.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self._hint, 0, Qt.AlignCenter)
+
+    def set_poster(self, pix: QPixmap | None) -> None:
+        if pix is not None and not pix.isNull():
+            scaled = pix.scaled(460, 240, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            self._poster.setPixmap(scaled)
+            self._poster.show()
+        else:
+            self._poster.clear()
+            self._poster.hide()
+
+    def set_resume_hint(self, text: str) -> None:
+        base = '单击画面暂停/播放 · 双击全屏 · Alt+数字切整数倍速'
+        self._hint.setText(f'{text}  |  {base}' if text else base)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.play_requested.emit()
+            return
+        super().mouseReleaseEvent(event)
 
 
 class _FullscreenWindow(QWidget):
@@ -366,6 +438,9 @@ class EmbeddedPlayerWidget(QFrame):
         self._muted = False
         self._speed = 1.0
         self._loaded = False
+        self._pending_start_sec = 0.0
+        self._osd_until = 0.0
+        self._osd_text = ''
 
         self._build_ui()
 
@@ -385,11 +460,17 @@ class EmbeddedPlayerWidget(QFrame):
         il.setContentsMargins(0, 0, 0, 0)
         il.setSpacing(0)
 
-        # 视频画布 / 降级占位
-        self._surface = _VideoSurface(self._inner)
+        # 画布栈：未开始播放前显示封面点击播放，开始播放后切到 libmpv 原生画布
+        self._canvas_stack = QStackedWidget(self._inner)
+        self._ready_cover = _ReadyCover(self._canvas_stack)
+        self._ready_cover.play_requested.connect(self.start_playback)
+        self._surface = _VideoSurface(self.handle_key_event, self._canvas_stack)
         self._surface.clicked.connect(self.toggle_pause)
         self._surface.double_clicked.connect(self.toggle_fullscreen)
-        il.addWidget(self._surface, 1)
+        self._canvas_stack.addWidget(self._ready_cover)
+        self._canvas_stack.addWidget(self._surface)
+        self._canvas_stack.setCurrentWidget(self._ready_cover)
+        il.addWidget(self._canvas_stack, 1)
 
         self._fallback_banner = QLabel('')
         self._fallback_banner.setObjectName('hanimeSub')
@@ -480,9 +561,10 @@ class EmbeddedPlayerWidget(QFrame):
         self._quality_combo.activated.connect(self._on_quality_selected)
         btn_row.addWidget(self._quality_combo)
 
-        # 倍速
+        # 倍速（支持 Alt+1..9 快捷切换整数倍速）
         self._speed_combo = QComboBox()
-        for spd in (0.75, 1.0, 1.25, 1.5, 2.0):
+        self._speed_combo.setToolTip('倍速（快捷键 Alt+1~9 切换整数倍速，Alt+0 恢复 1x）')
+        for spd in (0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0):
             self._speed_combo.addItem(f'{spd:g}x', spd)
         self._speed_combo.setCurrentIndex(1)
         self._speed_combo.activated.connect(self._on_speed_selected)
@@ -544,9 +626,12 @@ class EmbeddedPlayerWidget(QFrame):
             return None
 
     def _show_fallback(self, msg: str) -> None:
-        self._surface.hide()
+        self._canvas_stack.hide()
         self._fallback_banner.setText(msg)
         self._fallback_banner.show()
+
+    def set_poster_pixmap(self, pix: QPixmap | None) -> None:
+        self._ready_cover.set_poster(pix)
 
     def set_playlist_nav(self, *, visible: bool, has_prev: bool = False, has_next: bool = False) -> None:
         self._prev_btn.setVisible(visible)
@@ -563,7 +648,7 @@ class EmbeddedPlayerWidget(QFrame):
         proxy: str = '',
         prefer_quality: str = '',
         start_sec: float = 0.0,
-        autoplay: bool = True,
+        autoplay: bool = False,
     ) -> parse.HanimeSource | None:
         self._sources = list(sources)
         self._page_url = page_url
@@ -571,9 +656,11 @@ class EmbeddedPlayerWidget(QFrame):
         self._proxy = proxy
         self._duration = 0.0
         self._position = max(0.0, float(start_sec or 0.0))
+        self._pending_start_sec = self._position
         self._last_reported_pos = -10.0
         self._eof_emitted = False
         self._loaded = False
+        self._ready_cover.set_poster(None)
 
         self._quality_combo.blockSignals(True)
         self._quality_combo.clear()
@@ -594,13 +681,39 @@ class EmbeddedPlayerWidget(QFrame):
             return None
 
         if start_sec >= 5.0:
-            self._resume_label.setText(f'已从上次观看位置 {format_time(start_sec)} 继续播放')
+            self._resume_label.setText(f'将从上次观看位置 {format_time(start_sec)} 继续播放')
             self._resume_bar.show()
+            self._ready_cover.set_resume_hint(f'上次看到 {format_time(start_sec)}')
         else:
             self._resume_bar.hide()
+            self._ready_cover.set_resume_hint('')
 
-        self._start_stream(self._current_source, start_sec=start_sec, paused=not autoplay)
+        if autoplay:
+            self.start_playback()
+        else:
+            self._poll_timer.stop()
+            if self._backend is not None:
+                self._backend.stop()
+            self._fallback_banner.hide()
+            self._canvas_stack.show()
+            self._canvas_stack.setCurrentWidget(self._ready_cover)
+            self._seek_slider.setValue(0)
+            self._time_label.setText(f'{format_time(self._pending_start_sec)} / 00:00')
+            self._play_btn.setText('▶ 播放')
+            self._status_label.setText('就绪（点击画面或播放开始）')
         return self._current_source
+
+    def start_playback(self) -> None:
+        """用户手动点击开始播放（或连播自动触发）。"""
+        if self._current_source is None:
+            return
+        if self._loaded:
+            self.toggle_pause()
+            return
+        self._canvas_stack.show()
+        self._canvas_stack.setCurrentWidget(self._surface)
+        self._start_stream(self._current_source, start_sec=self._pending_start_sec, paused=False)
+        self._surface.setFocus()
 
     def select_source(self, source: parse.HanimeSource, *, keep_position: bool = True) -> None:
         idx = next((i for i, s in enumerate(self._sources) if s.url == source.url), -1)
@@ -608,7 +721,14 @@ class EmbeddedPlayerWidget(QFrame):
             self._quality_combo.setCurrentIndex(idx)
         pos = self._position if keep_position else 0.0
         self._current_source = source
-        self._start_stream(source, start_sec=pos, paused=False)
+        self._pending_start_sec = pos
+        if self._loaded:
+            self._canvas_stack.setCurrentWidget(self._surface)
+            self._start_stream(source, start_sec=pos, paused=False)
+        else:
+            # 尚未开始播放时切换清晰度，直接开始或保留待播清晰度由用户点「内置播放」时触发
+            self._canvas_stack.setCurrentWidget(self._surface)
+            self._start_stream(source, start_sec=pos, paused=False)
         self.quality_changed.emit(source)
 
     def _start_stream(self, source: parse.HanimeSource, *, start_sec: float = 0.0, paused: bool = False) -> None:
@@ -640,7 +760,13 @@ class EmbeddedPlayerWidget(QFrame):
     def current_position(self) -> tuple[float, float]:
         return self._position, self._duration
 
+    def is_playing_started(self) -> bool:
+        return self._loaded
+
     def toggle_pause(self) -> None:
+        if not self._loaded:
+            self.start_playback()
+            return
         if self._backend is None:
             if self._current_source is not None:
                 self._start_stream(self._current_source, start_sec=self._position, paused=False)
@@ -681,20 +807,48 @@ class EmbeddedPlayerWidget(QFrame):
     def _restart_from_zero(self) -> None:
         self._resume_bar.hide()
         self._position = 0.0
-        if self._backend is not None:
+        self._pending_start_sec = 0.0
+        self._ready_cover.set_resume_hint('')
+        if self._loaded and self._backend is not None:
             self._backend.seek_absolute(0.0)
             self._backend.set_paused(False)
+        elif self._current_source is not None:
+            self.start_playback()
 
     def _on_quality_selected(self, idx: int) -> None:
         src = self._quality_combo.itemData(idx)
         if src is not None and (self._current_source is None or src.url != self._current_source.url):
-            self.select_source(src, keep_position=True)
+            if self._loaded:
+                self.select_source(src, keep_position=True)
+            else:
+                self._current_source = src
+                self.quality_changed.emit(src)
 
-    def _on_speed_selected(self, idx: int) -> None:
-        spd = float(self._speed_combo.itemData(idx) or 1.0)
+    def set_speed(self, speed: float, *, show_hint: bool = False) -> None:
+        import time
+        spd = max(0.25, min(10.0, float(speed)))
         self._speed = spd
         if self._backend is not None:
             self._backend.set_speed(spd)
+        # 同步倍速下拉框（不存在则动态加入，如 Alt+5..9）
+        idx = next(
+            (i for i in range(self._speed_combo.count()) if abs(float(self._speed_combo.itemData(i) or 0) - spd) < 1e-3),
+            -1,
+        )
+        self._speed_combo.blockSignals(True)
+        if idx < 0:
+            self._speed_combo.addItem(f'{spd:g}x', spd)
+            idx = self._speed_combo.count() - 1
+        self._speed_combo.setCurrentIndex(idx)
+        self._speed_combo.blockSignals(False)
+        if show_hint:
+            self._osd_text = f'倍速 {spd:g}x'
+            self._osd_until = time.monotonic() + 1.5
+            self._status_label.setText(self._osd_text)
+
+    def _on_speed_selected(self, idx: int) -> None:
+        spd = float(self._speed_combo.itemData(idx) or 1.0)
+        self.set_speed(spd, show_hint=True)
 
     def toggle_mute(self) -> None:
         self._muted = not self._muted
@@ -751,7 +905,7 @@ class EmbeddedPlayerWidget(QFrame):
         if self._fullscreen:
             return
         if self._fs_win is None:
-            self._fs_win = _FullscreenWindow(self._handle_key)
+            self._fs_win = _FullscreenWindow(self.handle_key_event)
             self._fs_win.exit_requested.connect(self.exit_fullscreen)
         self._fullscreen = True
         self._fs_btn.setText('退出全屏')
@@ -772,20 +926,31 @@ class EmbeddedPlayerWidget(QFrame):
         self._inner.show()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
-        if self._handle_key(event):
+        if self.handle_key_event(event):
             event.accept()
             return
         super().keyPressEvent(event)
 
-    def _handle_key(self, event: QKeyEvent) -> bool:
+    def handle_key_event(self, event: QKeyEvent) -> bool:
         key = event.key()
+        mods = event.modifiers()
+
+        # Alt + 数字键（1~9 切换对应整数倍速，Alt+0 恢复 1x）
+        if mods & Qt.AltModifier:
+            if Qt.Key_1 <= key <= Qt.Key_9:
+                self.set_speed(float(key - Qt.Key_0), show_hint=True)
+                return True
+            if key == Qt.Key_0:
+                self.set_speed(1.0, show_hint=True)
+                return True
+
         if key == Qt.Key_Space:
             self.toggle_pause()
             return True
-        if key == Qt.Key_Left and self._backend is not None:
+        if key == Qt.Key_Left and self._backend is not None and self._loaded:
             self._backend.seek_relative(-5.0)
             return True
-        if key == Qt.Key_Right and self._backend is not None:
+        if key == Qt.Key_Right and self._backend is not None and self._loaded:
             self._backend.seek_relative(5.0)
             return True
         if key == Qt.Key_Up:
@@ -805,6 +970,7 @@ class EmbeddedPlayerWidget(QFrame):
     # ------------------------------------------------------------ 定时轮询同步
 
     def _poll(self) -> None:
+        import time
         if self._backend is None or not self._loaded:
             return
         st: PlayerState = self._backend.poll_state()
@@ -822,7 +988,9 @@ class EmbeddedPlayerWidget(QFrame):
             self._time_label.setText(f'{format_time(self._position)} / {format_time(self._duration)}')
 
         self._play_btn.setText('▶ 播放' if (st.paused or st.eof_reached) else '⏸ 暂停')
-        if st.eof_reached:
+        if time.monotonic() < self._osd_until and self._osd_text:
+            self._status_label.setText(self._osd_text)
+        elif st.eof_reached:
             self._status_label.setText('播放完毕')
         elif st.buffering:
             self._status_label.setText(f'缓冲中 {int(st.cache_pct)}%' if st.cache_pct > 0 else '缓冲中…')

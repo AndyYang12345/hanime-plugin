@@ -17,7 +17,7 @@ for p in (str(PLUGIN_ROOT / 'src'), str(PLUGIN_ROOT / 'vendor'), str(PLUGIN_ROOT
         sys.path.insert(0, p)
 
 from PySide6.QtCore import QEvent, QObject, QPointF, Qt, Signal  # noqa: E402
-from PySide6.QtGui import QMouseEvent  # noqa: E402
+from PySide6.QtGui import QKeyEvent, QMouseEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402
 
 import test_core  # noqa: E402
@@ -220,10 +220,29 @@ class HanimeUiTests(unittest.TestCase):
             parse.HanimeVideo(title='視頻 3002', url='https://hanime1.me/watch?v=3002', video_id='3002'),
         ])
         page.open_detail('https://hanime1.me/watch?v=3001', title='視頻 3001', playlist_mode=True)
+        self.assertTrue(_wait_until(
+            self.app,
+            lambda: page._current_detail is not None and page._current_detail.video_id == '3001',
+        ))
+        # 普通进入详情页默认不自动播放，等待手动点击播放
+        self.assertFalse(page._player.is_playing_started())
+        self.assertEqual(len(backends), 0)
+
+        # 手动点击开始播放
+        page._player.start_playback()
         self.assertTrue(_wait_until(self.app, lambda: len(backends) == 1 and len(backends[0].loads) >= 1))
 
         backend = backends[0]
         self.assertIn('3001-1080p.mp4', backend.loads[-1]['url'])
+
+        # Alt+3 切换 3 倍速、Alt+0 恢复 1 倍速
+        alt3 = QKeyEvent(QEvent.KeyPress, Qt.Key_3, Qt.AltModifier)
+        self.assertTrue(page._player.handle_key_event(alt3))
+        self.assertAlmostEqual(backend.state.speed, 3.0, places=2)
+        self.assertEqual(page._player._speed_combo.currentText(), '3x')
+        alt0 = QKeyEvent(QEvent.KeyPress, Qt.Key_0, Qt.AltModifier)
+        self.assertTrue(page._player.handle_key_event(alt0))
+        self.assertAlmostEqual(backend.state.speed, 1.0, places=2)
 
         # 模拟播放到 90 秒：自动记录进度到历史记录
         backend.state = PlayerState(time_pos=90.0, duration=600.0, paused=False, eof_reached=False, core_idle=False)
@@ -239,16 +258,17 @@ class HanimeUiTests(unittest.TestCase):
         self.assertIn('3001-720p.mp4', backend.loads[-1]['url'])
         self.assertAlmostEqual(backend.loads[-1]['start_sec'], 90.0, places=1)
 
-        # 触发播放结束：观看列表自动连播下一个 3002
+        # 触发播放结束：观看列表自动连播下一个 3002（自动播放）
         backend.state = PlayerState(time_pos=600.0, duration=600.0, paused=True, eof_reached=True, core_idle=False)
         page._player._poll()
         self.assertTrue(_wait_until(
             self.app,
             lambda: page._current_detail is not None and page._current_detail.video_id == '3002',
         ))
+        self.assertTrue(page._player.is_playing_started())
         self.assertIn('3002-720p.mp4', backend.loads[-1]['url'])  # 记住了用户偏好的 720p
 
-        # 把 3002 看到 120 秒后离开再重开，验证自动断点续播
+        # 把 3002 看到 120 秒后离开再重开，验证默认等待播放，手动点击后从 120 秒断点续播
         backend.state = PlayerState(time_pos=120.0, duration=600.0, paused=False, eof_reached=False, core_idle=False)
         page._player._poll()
         page.open_history(push=True)
@@ -259,15 +279,17 @@ class HanimeUiTests(unittest.TestCase):
         page.open_detail('https://hanime1.me/watch?v=3002', title='視頻 3002')
         self.assertTrue(_wait_until(
             self.app,
-            lambda: page._current_detail is not None and page._current_detail.video_id == '3002'
-            and len(backend.loads) >= 4,
+            lambda: page._current_detail is not None and page._current_detail.video_id == '3002',
         ))
+        self.assertFalse(page._player.is_playing_started())
+        page._player.start_playback()
         self.assertAlmostEqual(backend.loads[-1]['start_sec'], 120.0, places=1)
 
     def test_rubber_band_drag_selection_batch_watchlist_and_batch_download(self):
         routes = {
             parse.HOME_URL: test_core.FakeResp(200, test_core.HOME_HTML),
             'https://hanime1.me/search?tags%5B%5D=tag1': test_core.FakeResp(200, test_core.SEARCH_NEW_HTML),
+            'https://hanime1.me/watch?v=3001': test_core.FakeResp(200, DETAIL_3001_HTML),
         }
         _bridge, ctx, client = self._make_context_and_client(routes)
         page = HanimePage(ctx, client)
@@ -282,6 +304,8 @@ class HanimeUiTests(unittest.TestCase):
         self.app.processEvents()
 
         cards = page._selector.cards()
+        # 普通模式不展示左上角勾选圆圈
+        self.assertTrue(all(c.check_btn.isHidden() for c in cards))
         scroll_geom_before = page._scroll.geometry()
         c0_rect = page._selector._card_rect_in_container(cards[0])
         c1_rect = page._selector._card_rect_in_container(cards[1])
@@ -307,13 +331,32 @@ class HanimeUiTests(unittest.TestCase):
         QApplication.sendEvent(container, release)
         self.app.processEvents()
 
+        # 框选结束后自动进入多选模式并展示左上角勾选圆圈
+        self.assertTrue(page._selector.selection_mode())
+        self.assertTrue(all(not c.check_btn.isHidden() for c in cards))
         self.assertEqual(page._selector.selected_count(), 2)
         self.assertTrue(all(c.is_selected() for c in cards))
         self.assertTrue(page._batch_bar.isVisible())
 
-        # 批量添加到观看列表
+        # 多选模式下直接单击卡片逐个取消/重新选中
+        c0_center = cards[0].rect().center()
+        gc0 = QPointF(cards[0].mapToGlobal(c0_center))
+        QApplication.sendEvent(cards[0], QMouseEvent(QEvent.MouseButtonPress, QPointF(c0_center), gc0, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+        QApplication.sendEvent(cards[0], QMouseEvent(QEvent.MouseButtonRelease, QPointF(c0_center), gc0, Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+        self.app.processEvents()
+        self.assertEqual(page._selector.selected_count(), 1)
+        self.assertFalse(cards[0].is_selected())
+        # 再点一次重新勾选上
+        QApplication.sendEvent(cards[0], QMouseEvent(QEvent.MouseButtonPress, QPointF(c0_center), gc0, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+        QApplication.sendEvent(cards[0], QMouseEvent(QEvent.MouseButtonRelease, QPointF(c0_center), gc0, Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+        self.app.processEvents()
+        self.assertEqual(page._selector.selected_count(), 2)
+
+        # 批量添加到观看列表后自动退出多选模式并隐藏左上角勾选圆圈
         page.batch_watchlist_btn.click()
         self.app.processEvents()
+        self.assertFalse(page._selector.selection_mode())
+        self.assertTrue(all(c.check_btn.isHidden() for c in cards))
         self.assertEqual(page.library.watchlist_count(), 2)
         self.assertEqual(page.watchlist_btn.text(), '观看列表 (2)')
 
@@ -328,6 +371,19 @@ class HanimeUiTests(unittest.TestCase):
         urls, pref_h, auto_dl = ctx.tasks.batch_calls[0]
         self.assertEqual(urls, ['https://hanime1.me/watch?v=3001', 'https://hanime1.me/watch?v=3002'])
         self.assertEqual((pref_h, auto_dl), (720, True))
+
+        # 普通模式下直接单击卡片封面进入视频详情页（且默认不自动开始播放）
+        thumb0 = cards[0].thumb
+        t_center = thumb0.rect().center()
+        gt0 = QPointF(thumb0.mapToGlobal(t_center))
+        QApplication.sendEvent(thumb0, QMouseEvent(QEvent.MouseButtonPress, QPointF(t_center), gt0, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+        QApplication.sendEvent(thumb0, QMouseEvent(QEvent.MouseButtonRelease, QPointF(t_center), gt0, Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+        self.assertTrue(_wait_until(
+            self.app,
+            lambda: page._current_route.kind == 'detail' and page._current_detail is not None
+            and page._current_detail.video_id == '3001',
+        ))
+        self.assertFalse(page._player.is_playing_started())
 
         # 切到观看列表页，全选并批量移出
         page.open_watchlist(push=True)

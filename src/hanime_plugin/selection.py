@@ -189,8 +189,9 @@ class SelectableVideoCard(QFrame):
         self.check_btn.setFixedSize(24, 24)
         self.check_btn.move(6, 6)
         self.check_btn.setCursor(Qt.PointingHandCursor)
-        self.check_btn.setToolTip('选中 / 取消选中（也可鼠标拖拽框选）')
+        self.check_btn.setToolTip('选中 / 取消选中')
         self.check_btn.clicked.connect(self._handle_check_click)
+        self.check_btn.hide()       # 默认普通浏览模式不显示左上角勾选圆圈
 
         if badge_text or in_watchlist:
             tag_txt = badge_text or '在列表'
@@ -233,6 +234,9 @@ class SelectableVideoCard(QFrame):
     def _emit_context_menu(self, pos: QPoint) -> None:
         if self._on_context_menu is not None:
             self._on_context_menu(self, self.mapToGlobal(pos))
+
+    def set_check_visible(self, visible: bool) -> None:
+        self.check_btn.setVisible(bool(visible))
 
     def is_selected(self) -> bool:
         return self._selected
@@ -287,7 +291,11 @@ class RubberBandSelector(QObject):
         self._overlay.set_accent(color_str)
 
     def set_selection_mode(self, enabled: bool) -> None:
-        self._selection_mode = bool(enabled)
+        val = bool(enabled)
+        if self._selection_mode == val:
+            return
+        self._selection_mode = val
+        self._sync_cards()
 
     def selection_mode(self) -> bool:
         return self._selection_mode
@@ -305,6 +313,7 @@ class RubberBandSelector(QObject):
     def register_card(self, card: SelectableVideoCard) -> None:
         self._cards.append(card)
         self._install_recursive(card)
+        card.set_check_visible(self._selection_mode or bool(self._selected_keys))
         if card.card_key in self._selected_keys:
             card.set_selected(True)
 
@@ -351,11 +360,14 @@ class RubberBandSelector(QObject):
             self._selected_keys.discard(card.card_key)
         else:
             self._selected_keys.add(card.card_key)
+            self._selection_mode = True
         self._anchor_index = idx
         self._sync_cards()
 
     def select_all(self) -> None:
         self._selected_keys = {c.card_key for c in self.cards()}
+        if self._selected_keys:
+            self._selection_mode = True
         self._sync_cards()
 
     def invert_selection(self) -> None:
@@ -364,7 +376,7 @@ class RubberBandSelector(QObject):
         self._sync_cards()
 
     def clear_selection(self) -> None:
-        if not self._selected_keys:
+        if not self._selected_keys and not self._selection_mode:
             return
         self._selected_keys.clear()
         self._anchor_index = -1
@@ -378,10 +390,14 @@ class RubberBandSelector(QObject):
         lo, hi = min(start, target_idx), max(start, target_idx)
         for i in range(lo, hi + 1):
             self._selected_keys.add(cards[i].card_key)
+        if self._selected_keys:
+            self._selection_mode = True
         self._sync_cards()
 
     def _sync_cards(self) -> None:
+        show_checks = self._selection_mode or bool(self._selected_keys)
         for card in self.cards():
+            card.set_check_visible(show_checks)
             card.set_selected(card.card_key in self._selected_keys)
         self.selection_changed.emit()
 
@@ -400,6 +416,12 @@ class RubberBandSelector(QObject):
     def _card_rect_in_container(self, card: SelectableVideoCard) -> QRect:
         tl = card.mapTo(self._container, QPoint(0, 0))
         return QRect(tl, card.size())
+
+    def _card_at_pos(self, pos: QPoint) -> SelectableVideoCard | None:
+        for card in self.cards():
+            if self._card_rect_in_container(card).contains(pos):
+                return card
+        return None
 
     def _update_drag_rect(self, cur_pos: QPoint) -> None:
         rect = QRect(self._press_pos, cur_pos).normalized()
@@ -462,10 +484,10 @@ class RubberBandSelector(QObject):
             self._dragging = False
             self._press_pos = pos
             self._last_global_pos = gpos
-            self._press_card = self._card_for(obj)
+            self._press_card = self._card_for(obj) or self._card_at_pos(pos)
             self._additive_drag = bool(event.modifiers() & Qt.ControlModifier)
             self._base_selection = set(self._selected_keys)
-            return False
+            return True
 
         if etype == QEvent.MouseMove and self._pressing:
             if not (event.buttons() & Qt.LeftButton):
@@ -491,11 +513,16 @@ class RubberBandSelector(QObject):
             self._cancel_drag()
 
             if was_dragging:
+                # 框选命中视频后自动开启多选模式，方便继续逐个点击增删选
+                if self._selected_keys and not self._selection_mode:
+                    self._selection_mode = True
+                    self._sync_cards()
                 return True
 
             # 单击行为
             if press_card is None:
                 if not (mods & (Qt.ControlModifier | Qt.ShiftModifier)):
+                    self._selection_mode = False
                     self.clear_selection()
                 return False
 
@@ -507,7 +534,7 @@ class RubberBandSelector(QObject):
             if (mods & Qt.ControlModifier) or self._selection_mode:
                 self.toggle_card(press_card)
                 return True
-            # 普通单击：打开视频详情
+            # 普通模式单击：直接进入视频播放界面
             press_card.trigger_open()
             return True
 
