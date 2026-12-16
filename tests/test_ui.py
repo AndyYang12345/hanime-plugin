@@ -338,6 +338,49 @@ class HanimeUiTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(page.library.watchlist_count(), 0)
 
+    def test_search_pager_direct_jump_and_fly_particle(self):
+        from PySide6.QtCore import QPointF, QRect
+        from PySide6.QtGui import QColor, QPixmap
+        from hanime_plugin import anim
+
+        page5_html = test_core.SEARCH_NEW_HTML.replace('新佈局卡片一', '第5頁卡片一')
+        routes = {
+            parse.HOME_URL: test_core.FakeResp(200, test_core.HOME_HTML),
+            'https://hanime1.me/search?tags%5B%5D=tag1': test_core.FakeResp(200, test_core.SEARCH_NEW_HTML),
+            'https://hanime1.me/search?tags%5B%5D=tag1&page=3': test_core.FakeResp(200, page5_html),
+        }
+        _bridge, ctx, client = self._make_context_and_client(routes)
+        page = HanimePage(ctx, client)
+        page.resize(960, 720)
+        self.addCleanup(page.close)
+        self.assertTrue(_wait_until(self.app, lambda: page._stack.currentWidget() is page._scroll))
+
+        page.open_search('https://hanime1.me/search?tags%5B%5D=tag1', title='标签：tag1')
+        self.assertTrue(_wait_until(self.app, lambda: hasattr(page, '_page_jump_input') and page._page_jump_input is not None))
+
+        # 直接输入特定页码 3 并点击跳转
+        page._page_jump_input.setText('3')
+        page._page_jump_btn.click()
+        self.assertTrue(_wait_until(
+            self.app,
+            lambda: page._current_route.kind == 'search' and 'page=3' in page._current_route.target
+            and page._stack.currentWidget() is page._scroll,
+        ))
+        self.assertEqual(page._selector.cards()[0].video.title, '第5頁卡片一')
+
+        # 验证飞入粒子几何收缩轨迹与绘制无异常
+        pix = QPixmap(64, 36)
+        pix.fill(QColor('#4488cc'))
+        particle = anim._FlyParticle(page, QRect(40, 260, 200, 114), QPointF(220.0, 24.0), pix, QColor('#c6613f'), 54.0)
+        start_w = particle.width()
+        particle.set_progress(0.5)
+        mid_w = particle.width()
+        particle.set_progress(1.0)
+        end_w = particle.width()
+        self.assertGreater(start_w, mid_w)
+        self.assertGreaterEqual(mid_w, end_w)
+        particle.deleteLater()
+
     def test_theme_and_stale_request_discard(self):
         gate = threading.Event()
         routes = {

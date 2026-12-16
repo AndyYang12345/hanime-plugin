@@ -329,14 +329,17 @@ class RubberBandSelector(QObject):
     def cards(self) -> list[SelectableVideoCard]:
         return [c for c in self._cards if _widget_alive(c)]
 
-    def selected_videos(self) -> list[parse.HanimeVideo]:
-        out: list[parse.HanimeVideo] = []
+    def selected_cards(self) -> list[SelectableVideoCard]:
+        out: list[SelectableVideoCard] = []
         seen: set[str] = set()
         for card in self.cards():
             if card.card_key in self._selected_keys and card.card_key not in seen:
                 seen.add(card.card_key)
-                out.append(card.video)
+                out.append(card)
         return out
+
+    def selected_videos(self) -> list[parse.HanimeVideo]:
+        return [c.video for c in self.selected_cards()]
 
     def selected_count(self) -> int:
         return len(self.selected_videos())

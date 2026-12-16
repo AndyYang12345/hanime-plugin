@@ -351,6 +351,14 @@ class ParseTests(unittest.TestCase):
         self.assertIn('query=%E6%B8%AC%E8%A9%A6', parse.build_search_url('測試'))
         self.assertIn('page=2', parse.build_search_url('abc', page=2))
         self.assertIn('tags%5B%5D=tag1', parse.build_tag_url('tag1'))
+        # 翻页 URL 构造：保留原参数并替换页码
+        p5 = parse.build_page_url('https://hanime1.me/search?tags%5B%5D=tag1&page=2', 5)
+        self.assertIn('tags%5B%5D=tag1', p5)
+        self.assertIn('page=5', p5)
+        self.assertNotIn('page=2', p5)
+        p1 = parse.build_page_url(p5, 1)
+        self.assertNotIn('page=', p1)
+        self.assertIn('tags%5B%5D=tag1', p1)
 
 
 class ClientAndExtractorTests(unittest.TestCase):

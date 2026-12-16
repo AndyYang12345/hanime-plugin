@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse
+from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup
 
@@ -124,6 +124,7 @@ class HanimeSearchPage:
     videos: tuple[HanimeVideo, ...] = ()
     layout: str = 'old'     # 'old' | 'new' | 'empty'
     page: int = 1
+    total_pages: int = 1
     has_next: bool = False
     next_url: str = ''
     prev_url: str = ''
@@ -167,6 +168,18 @@ def build_tag_url(tag: str, *, page: int = 1) -> str:
     if page > 1:
         params.append(('page', str(page)))
     return f'{SEARCH_URL}?{urlencode(params)}'
+
+
+def build_page_url(base_url: str, page: int) -> str:
+    """在保留原有搜索/标签/分类参数的前提下构造指定页码 URL。"""
+    target_page = max(1, int(page))
+    raw = (base_url or '').strip() or SEARCH_URL
+    parts = urlsplit(raw)
+    pairs = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != 'page']
+    if target_page > 1:
+        pairs.append(('page', str(target_page)))
+    return urlunsplit((parts.scheme or 'https', parts.netloc or 'hanime1.me', parts.path or '/search',
+                       urlencode(pairs), ''))
 
 
 def _abs_url(href: str, base: str = BASE_URL) -> str:
@@ -446,7 +459,9 @@ def parse_home(html: str) -> HanimeHome:
 
 # ---------------------------------------------------------------- 搜索解析
 
-def _parse_pagination(soup: BeautifulSoup, page_url: str) -> tuple[int, bool, str, str, tuple[tuple[int, str], ...]]:
+def _parse_pagination(
+    soup: BeautifulSoup, page_url: str
+) -> tuple[int, int, bool, str, str, tuple[tuple[int, str], ...]]:
     current_page = 1
     if page_url:
         qs = parse_qs(urlparse(page_url).query)
@@ -467,13 +482,16 @@ def _parse_pagination(soup: BeautifulSoup, page_url: str) -> tuple[int, bool, st
             if pnum > 0 and pnum not in page_map:
                 page_map[pnum] = abs_href
 
+    total_pages = max([current_page, *page_map.keys()])
     next_url = page_map.get(current_page + 1, '')
     prev_url = page_map.get(current_page - 1, '') if current_page > 1 else ''
+    if current_page > 1 and not prev_url and page_url:
+        prev_url = build_page_url(page_url, current_page - 1)
     has_next = bool(next_url) or any(p > current_page for p in page_map)
     if not next_url and has_next:
         next_p = min(p for p in page_map if p > current_page)
         next_url = page_map[next_p]
-    return current_page, has_next, next_url, prev_url, tuple(sorted(page_map.items()))
+    return current_page, total_pages, has_next, next_url, prev_url, tuple(sorted(page_map.items()))
 
 
 def _looks_like_hanime_page(soup: BeautifulSoup, html: str) -> bool:
@@ -487,7 +505,7 @@ def parse_search(html: str, page_url: str = '') -> HanimeSearchPage:
     if is_challenge_html(html):
         raise ChallengeError('搜索页触发了 Cloudflare 验证')
     soup = _soup(html)
-    page, has_next, next_url, prev_url, extra = _parse_pagination(soup, page_url)
+    page, total_pages, has_next, next_url, prev_url, extra = _parse_pagination(soup, page_url)
 
     # 1. 旧布局（关键词搜索）
     old_items = soup.select(SEL_OLD_CARD)
@@ -500,7 +518,7 @@ def parse_search(html: str, page_url: str = '') -> HanimeSearchPage:
                 seen_urls.add(v.url)
                 videos.append(v)
         return HanimeSearchPage(
-            videos=tuple(videos), layout='old', page=page,
+            videos=tuple(videos), layout='old', page=page, total_pages=total_pages,
             has_next=has_next, next_url=next_url, prev_url=prev_url, extra_pages=extra,
         )
 
@@ -516,14 +534,14 @@ def parse_search(html: str, page_url: str = '') -> HanimeSearchPage:
                 videos.append(v)
         if videos:
             return HanimeSearchPage(
-                videos=tuple(videos), layout='new', page=page,
+                videos=tuple(videos), layout='new', page=page, total_pages=total_pages,
                 has_next=has_next, next_url=next_url, prev_url=prev_url, extra_pages=extra,
             )
 
     # 3. 无结果 vs 结构异常
     if _looks_like_hanime_page(soup, html):
         return HanimeSearchPage(
-            videos=(), layout='empty', page=page,
+            videos=(), layout='empty', page=page, total_pages=total_pages,
             has_next=has_next, next_url=next_url, prev_url=prev_url, extra_pages=extra,
         )
     raise StructureError('搜索页结构异常，未能识别视频卡片或搜索页面')

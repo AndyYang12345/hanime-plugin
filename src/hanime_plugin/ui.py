@@ -11,8 +11,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from PySide6.QtCore import QPoint, QSize, Qt
-from PySide6.QtGui import QFont, QPixmap
+from PySide6.QtCore import QPoint, QPointF, QRect, QSize, Qt
+from PySide6.QtGui import QFont, QIntValidator, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import parse
+from . import anim, parse
 from .client import HanimeClient, HanimeClientError, VerificationRequiredError
 from .library import HistoryEntry, WatchItem, WatchLibrary, format_time
 from .player import EmbeddedPlayerWidget
@@ -217,6 +217,23 @@ class HanimePage(QWidget):
                 border: 1px solid {accent};
                 color: {accent};
                 font-weight: 600;
+            }}
+            QPushButton#hanimeBtn[pulse="true"] {{
+                background: {accent};
+                color: {on_accent};
+                border: 1px solid {accent};
+                font-weight: 700;
+            }}
+            QLineEdit#hanimePageJumpInput {{
+                background: {field};
+                color: {text};
+                border: 1px solid {border_strong};
+                border-radius: 8px;
+                padding: 4px 8px;
+                min-height: 22px;
+            }}
+            QLineEdit#hanimePageJumpInput:focus {{
+                border: 1px solid {accent};
             }}
             QPushButton#hanimeBtn:disabled {{
                 color: {text3};
@@ -728,25 +745,88 @@ class HanimePage(QWidget):
             self.context.tasks.add_url(u, prefer_height=prefer_height, auto_download=auto_download)
         return len(urls)
 
+    def _capture_widget_source(self, widget: QWidget | None) -> list[tuple[QRect, QPixmap | None]]:
+        if not _widget_alive(widget):
+            return []
+        tl = widget.mapTo(self, QPoint(0, 0))
+        rect = QRect(tl, widget.size())
+        pix = widget.pixmap() if isinstance(widget, QLabel) else None
+        if pix is not None and pix.isNull():
+            pix = None
+        return [(rect, pix)]
+
+    def _capture_cards_sources(self, cards: list[SelectableVideoCard]) -> list[tuple[QRect, QPixmap | None]]:
+        out: list[tuple[QRect, QPixmap | None]] = []
+        for card in cards:
+            if not _widget_alive(card):
+                continue
+            src = self._capture_widget_source(card.thumb)
+            if src:
+                out.extend(src)
+        return out
+
+    def _watchlist_target_pos(self) -> QPointF:
+        tl = self.watchlist_btn.mapTo(self, QPoint(0, 0))
+        return QPointF(tl.x() + self.watchlist_btn.width() * 0.5, tl.y() + self.watchlist_btn.height() * 0.5)
+
+    def _download_target_pos(self) -> QPointF:
+        # 指向宿主左侧侧栏的「解析结果 / 下载」区域
+        return QPointF(16.0, 28.0)
+
+    def _fly_to_watchlist(self, sources: list[tuple[QRect, QPixmap | None]]) -> None:
+        accent = self._tok('accent', '#c6613f')
+        anim.launch_fly_animation(
+            self,
+            sources,
+            self._watchlist_target_pos(),
+            accent=accent,
+            on_arrive=lambda: anim.pulse_widget(self.watchlist_btn),
+        )
+
+    def _fly_to_download(
+        self,
+        sources: list[tuple[QRect, QPixmap | None]],
+        on_arrive: Callable[[], None],
+    ) -> None:
+        accent = self._tok('accent', '#c6613f')
+        anim.launch_fly_animation(
+            self,
+            sources,
+            self._download_target_pos(),
+            accent=accent,
+            duration_ms=360,
+            on_arrive=on_arrive,
+        )
+
     def _batch_submit_tasks(self, *, auto_download: bool) -> None:
-        videos = self._selector.selected_videos()
+        cards = self._selector.selected_cards()
+        videos = [c.video for c in cards]
         if not videos:
             return
+        sources = self._capture_cards_sources(cards)
         height = self._batch_quality.currentData()
         urls = [v.url for v in videos if v.url]
-        added = self._submit_urls(urls, prefer_height=height, auto_download=auto_download)
         self._exit_batch_selection()
-        action = '加入下载队列' if auto_download else '加入解析列表'
-        if added > 0:
-            self.context.ui.notify(f'已将 {added} 个视频{action}', 'ok')
+
+        def _commit() -> None:
+            added = self._submit_urls(urls, prefer_height=height, auto_download=auto_download)
+            action = '加入下载队列' if auto_download else '加入解析列表'
+            if added > 0:
+                self.context.ui.notify(f'已将 {added} 个视频{action}', 'ok')
+
+        self._fly_to_download(sources, _commit)
 
     def _batch_add_to_watchlist(self) -> None:
-        videos = self._selector.selected_videos()
+        cards = self._selector.selected_cards()
+        videos = [c.video for c in cards]
         if not videos:
             return
+        sources = self._capture_cards_sources(cards)
         added, skipped = self.library.add_to_watchlist(videos)
         self._refresh_watchlist_nav()
         self._exit_batch_selection()
+        if added > 0:
+            self._fly_to_watchlist(sources)
         if added and skipped:
             self.context.ui.notify(f'已添加 {added} 个视频到观看列表（跳过 {skipped} 个已存在）', 'ok')
         elif added:
@@ -1023,9 +1103,15 @@ class HanimePage(QWidget):
                 in_watchlist=cur_in_wl,
                 on_open=lambda: open_cb(card.video),
                 on_toggle_select=lambda: self._selector.toggle_card(card),
-                on_toggle_watchlist=lambda: self._toggle_single_watchlist(card.video),
-                on_download=lambda: self._submit_urls([card.video.url], prefer_height=None, auto_download=True),
-                on_parse=lambda: self._submit_urls([card.video.url], prefer_height=None, auto_download=False),
+                on_toggle_watchlist=lambda: self._toggle_single_watchlist(card.video, source_widget=card.thumb),
+                on_download=lambda: self._fly_to_download(
+                    self._capture_widget_source(card.thumb),
+                    lambda u=card.video.url: self._submit_urls([u], prefer_height=None, auto_download=True),
+                ),
+                on_parse=lambda: self._fly_to_download(
+                    self._capture_widget_source(card.thumb),
+                    lambda u=card.video.url: self._submit_urls([u], prefer_height=None, auto_download=False),
+                ),
                 extra_actions=extra_context_actions,
             )
             menu.exec(global_pos)
@@ -1043,7 +1129,13 @@ class HanimePage(QWidget):
         self._load_image_async(video.thumbnail, card.thumb, QSize(204, 116), gen)
         return card
 
-    def _toggle_single_watchlist(self, video: Any, *, button: QPushButton | None = None) -> bool:
+    def _toggle_single_watchlist(
+        self,
+        video: Any,
+        *,
+        button: QPushButton | None = None,
+        source_widget: QWidget | None = None,
+    ) -> bool:
         url = video.page_url if isinstance(video, parse.HanimeDetail) else video.url
         if self.library.in_watchlist(url):
             self.library.remove_from_watchlist(url)
@@ -1056,6 +1148,8 @@ class HanimePage(QWidget):
         self._refresh_watchlist_nav()
         if button is not None and _widget_alive(button):
             button.setText('✓ 已在列表')
+        if source_widget is not None:
+            self._fly_to_watchlist(self._capture_widget_source(source_widget))
         self.context.ui.notify('已加入观看列表', 'ok')
         return True
 
@@ -1151,7 +1245,11 @@ class HanimePage(QWidget):
                 wl_btn = QPushButton('✓ 已在列表' if self.library.in_watchlist(data.banner.url) else '+ 观看列表')
                 wl_btn.setObjectName('hanimeBtn')
                 wl_btn.setCursor(Qt.PointingHandCursor)
-                wl_btn.clicked.connect(lambda _=False, v=data.banner, b=wl_btn: self._toggle_single_watchlist(v, button=b))
+                wl_btn.clicked.connect(
+                    lambda _=False, v=data.banner, b=wl_btn, t=thumb: self._toggle_single_watchlist(
+                        v, button=b, source_widget=t
+                    )
+                )
                 act.addWidget(wl_btn)
                 act.addStretch(1)
                 info.addLayout(act)
@@ -1202,12 +1300,19 @@ class HanimePage(QWidget):
                 card = self._make_card(v, gen)
                 wl_btn = QPushButton('✓ 已在列表' if self.library.in_watchlist(v.url) else '+ 列表')
                 wl_btn.setObjectName('hanimeMiniBtn')
-                wl_btn.clicked.connect(lambda _=False, vid=v, b=wl_btn: self._toggle_single_watchlist(vid, button=b))
+                wl_btn.clicked.connect(
+                    lambda _=False, vid=v, b=wl_btn, t=card.thumb: self._toggle_single_watchlist(
+                        vid, button=b, source_widget=t
+                    )
+                )
                 card.footer_layout.addWidget(wl_btn)
                 dl_btn = QPushButton('下载')
                 dl_btn.setObjectName('hanimeMiniBtn')
                 dl_btn.clicked.connect(
-                    lambda _=False, u=v.url: self._submit_urls([u], prefer_height=None, auto_download=True)
+                    lambda _=False, u=v.url, t=card.thumb: self._fly_to_download(
+                        self._capture_widget_source(t),
+                        lambda url=u: self._submit_urls([url], prefer_height=None, auto_download=True),
+                    )
                 )
                 card.footer_layout.addWidget(dl_btn)
                 card.footer_layout.addStretch(1)
@@ -1238,47 +1343,121 @@ class HanimePage(QWidget):
                 card = self._make_card(v, gen)
                 wl_btn = QPushButton('✓ 已在列表' if self.library.in_watchlist(v.url) else '+ 列表')
                 wl_btn.setObjectName('hanimeMiniBtn')
-                wl_btn.clicked.connect(lambda _=False, vid=v, b=wl_btn: self._toggle_single_watchlist(vid, button=b))
+                wl_btn.clicked.connect(
+                    lambda _=False, vid=v, b=wl_btn, t=card.thumb: self._toggle_single_watchlist(
+                        vid, button=b, source_widget=t
+                    )
+                )
                 card.footer_layout.addWidget(wl_btn)
                 dl_btn = QPushButton('下载')
                 dl_btn.setObjectName('hanimeMiniBtn')
                 dl_btn.clicked.connect(
-                    lambda _=False, u=v.url: self._submit_urls([u], prefer_height=None, auto_download=True)
+                    lambda _=False, u=v.url, t=card.thumb: self._fly_to_download(
+                        self._capture_widget_source(t),
+                        lambda url=u: self._submit_urls([url], prefer_height=None, auto_download=True),
+                    )
                 )
                 card.footer_layout.addWidget(dl_btn)
                 card.footer_layout.addStretch(1)
                 grid.addWidget(card)
             self._scroll_layout.addWidget(grid_wrap)
 
-        if data.prev_url or data.next_url:
-            pager = QHBoxLayout()
-            pager.addStretch(1)
-            prev_btn = QPushButton('← 上一页')
-            prev_btn.setObjectName('hanimeBtn')
-            prev_btn.setEnabled(bool(data.prev_url))
-            if data.prev_url:
-                prev_btn.clicked.connect(
-                    lambda _=False, u=data.prev_url, t=route.title: self.open_search(u, title=t, push=True)
-                )
-            pager.addWidget(prev_btn)
-
-            page_lbl = QLabel(f'第 {data.page} 页')
-            page_lbl.setObjectName('hanimeMeta')
-            pager.addWidget(page_lbl)
-
-            next_btn = QPushButton('下一页 →')
-            next_btn.setObjectName('hanimeBtn')
-            next_btn.setEnabled(bool(data.next_url))
-            if data.next_url:
-                next_btn.clicked.connect(
-                    lambda _=False, u=data.next_url, t=route.title: self.open_search(u, title=t, push=True)
-                )
-            pager.addWidget(next_btn)
-            pager.addStretch(1)
-            self._scroll_layout.addLayout(pager)
+        if data.total_pages > 1 or data.prev_url or data.next_url or data.page > 1:
+            self._scroll_layout.addLayout(self._build_pager(data, route))
 
         self._scroll_layout.addStretch(1)
         self._stack.setCurrentWidget(self._scroll)
+
+    def _build_pager(self, data: parse.HanimeSearchPage, route: _Route) -> QHBoxLayout:
+        pager = QHBoxLayout()
+        pager.setSpacing(6)
+        pager.addStretch(1)
+
+        page_map = dict(data.extra_pages)
+        cur = data.page
+        total = max(cur, data.total_pages)
+
+        def _go_page(p: int) -> None:
+            target = max(1, int(p))
+            if target == cur:
+                return
+            url = page_map.get(target) or parse.build_page_url(route.target, target)
+            self.open_search(url, title=route.title, push=True)
+
+        prev_btn = QPushButton('← 上一页')
+        prev_btn.setObjectName('hanimeBtn')
+        prev_btn.setEnabled(cur > 1)
+        prev_btn.clicked.connect(lambda _=False: _go_page(cur - 1))
+        pager.addWidget(prev_btn)
+
+        # 生成紧凑页码序列（首页、当前页左右各 2 页、末页，中间用 … 省略）
+        nums: set[int] = {1, cur, total}
+        for p in range(max(1, cur - 2), min(total, cur + 2) + 1):
+            nums.add(p)
+        sorted_nums = sorted(p for p in nums if p >= 1)
+
+        last_p = 0
+        for p in sorted_nums:
+            if last_p and p - last_p > 1:
+                dots = QLabel('…')
+                dots.setObjectName('hanimeMeta')
+                pager.addWidget(dots)
+            btn = QPushButton(str(p))
+            btn.setObjectName('hanimePrimaryBtn' if p == cur else 'hanimeBtn')
+            btn.setMinimumWidth(36)
+            btn.setEnabled(p != cur)
+            if p != cur:
+                btn.setCursor(Qt.PointingHandCursor)
+                btn.clicked.connect(lambda _=False, target=p: _go_page(target))
+            pager.addWidget(btn)
+            last_p = p
+
+        next_btn = QPushButton('下一页 →')
+        next_btn.setObjectName('hanimeBtn')
+        next_btn.setEnabled(data.has_next or cur < total)
+        next_btn.clicked.connect(lambda _=False: _go_page(cur + 1))
+        pager.addWidget(next_btn)
+
+        pager.addSpacing(10)
+        jump_lbl = QLabel('跳至')
+        jump_lbl.setObjectName('hanimeMeta')
+        pager.addWidget(jump_lbl)
+
+        jump_input = QLineEdit()
+        jump_input.setObjectName('hanimePageJumpInput')
+        jump_input.setFixedWidth(58)
+        jump_input.setAlignment(Qt.AlignCenter)
+        jump_input.setPlaceholderText(str(cur))
+        jump_input.setValidator(QIntValidator(1, max(9999, total), jump_input))
+        pager.addWidget(jump_input)
+        self._page_jump_input = jump_input
+
+        suffix = QLabel(f'/ {total} 页' if total > 1 else '页')
+        suffix.setObjectName('hanimeMeta')
+        pager.addWidget(suffix)
+
+        def _do_jump() -> None:
+            raw = jump_input.text().strip()
+            if not raw or not raw.isdigit():
+                self.context.ui.notify('请输入有效的页码数字', 'info')
+                return
+            target = int(raw)
+            if target < 1:
+                target = 1
+            elif total > 1 and target > total and not data.has_next:
+                target = total
+            _go_page(target)
+
+        jump_input.returnPressed.connect(_do_jump)
+        jump_btn = QPushButton('跳转')
+        jump_btn.setObjectName('hanimeBtn')
+        jump_btn.setCursor(Qt.PointingHandCursor)
+        jump_btn.clicked.connect(_do_jump)
+        pager.addWidget(jump_btn)
+        self._page_jump_btn = jump_btn
+
+        pager.addStretch(1)
+        return pager
 
     # ------------------------------------------------------------ 观看列表视图
 
@@ -1414,7 +1593,11 @@ class HanimePage(QWidget):
 
                 wl_b = QPushButton('✓ 已在列表' if self.library.in_watchlist(entry.url) else '+ 列表')
                 wl_b.setObjectName('hanimeMiniBtn')
-                wl_b.clicked.connect(lambda _=False, e=entry, b=wl_b: self._toggle_single_watchlist(e, button=b))
+                wl_b.clicked.connect(
+                    lambda _=False, e=entry, b=wl_b, t=card.thumb: self._toggle_single_watchlist(
+                        e, button=b, source_widget=t
+                    )
+                )
                 card.footer_layout.addWidget(wl_b)
 
                 del_b = QPushButton('删除')
@@ -1550,7 +1733,9 @@ class HanimePage(QWidget):
         wl_toggle = QPushButton('✓ 已在观看列表' if self.library.in_watchlist(detail.page_url) else '+ 加入观看列表')
         wl_toggle.setObjectName('hanimeBtn')
         wl_toggle.setCursor(Qt.PointingHandCursor)
-        wl_toggle.clicked.connect(lambda _=False, d=detail, b=wl_toggle: self._toggle_detail_watchlist(d, b))
+        wl_toggle.clicked.connect(
+            lambda _=False, d=detail, b=wl_toggle, p=poster: self._toggle_detail_watchlist(d, b, source_widget=p)
+        )
         quick_row.addWidget(wl_toggle)
 
         open_orig = QPushButton('在浏览器打开原页面')
@@ -1585,7 +1770,9 @@ class HanimePage(QWidget):
             dl_btn.setObjectName('hanimePrimaryBtn')
             dl_btn.setCursor(Qt.PointingHandCursor)
             dl_btn.clicked.connect(
-                lambda _=False, s=src, u=detail.page_url: self._download_source(u, s, auto_download=True)
+                lambda _=False, s=src, u=detail.page_url, p=poster: self._download_source(
+                    u, s, auto_download=True, source_widget=p
+                )
             )
             row.addWidget(dl_btn)
 
@@ -1593,7 +1780,9 @@ class HanimePage(QWidget):
             parse_btn.setObjectName('hanimeBtn')
             parse_btn.setCursor(Qt.PointingHandCursor)
             parse_btn.clicked.connect(
-                lambda _=False, s=src, u=detail.page_url: self._download_source(u, s, auto_download=False)
+                lambda _=False, s=src, u=detail.page_url, p=poster: self._download_source(
+                    u, s, auto_download=False, source_widget=p
+                )
             )
             row.addWidget(parse_btn)
 
@@ -1630,8 +1819,10 @@ class HanimePage(QWidget):
         self._scroll_layout.addStretch(1)
         self._stack.setCurrentWidget(self._scroll)
 
-    def _toggle_detail_watchlist(self, detail: parse.HanimeDetail, btn: QPushButton) -> None:
-        added = self._toggle_single_watchlist(detail)
+    def _toggle_detail_watchlist(
+        self, detail: parse.HanimeDetail, btn: QPushButton, *, source_widget: QWidget | None = None
+    ) -> None:
+        added = self._toggle_single_watchlist(detail, source_widget=source_widget)
         if _widget_alive(btn):
             btn.setText('✓ 已在观看列表' if added else '+ 加入观看列表')
 
@@ -1697,6 +1888,17 @@ class HanimePage(QWidget):
         self.context.ui.open_external(source.url)
         self.context.ui.notify(f'已用系统默认程序打开 {source.label}', 'info')
 
-    def _download_source(self, page_url: str, source: parse.HanimeSource, *, auto_download: bool) -> None:
+    def _download_source(
+        self,
+        page_url: str,
+        source: parse.HanimeSource,
+        *,
+        auto_download: bool,
+        source_widget: QWidget | None = None,
+    ) -> None:
         height = source.height if source.height > 0 else None
-        self.context.tasks.add_url(page_url, prefer_height=height, auto_download=auto_download)
+        sources = self._capture_widget_source(source_widget) if source_widget is not None else []
+        self._fly_to_download(
+            sources,
+            lambda: self.context.tasks.add_url(page_url, prefer_height=height, auto_download=auto_download),
+        )
