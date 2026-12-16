@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -148,6 +148,7 @@ class MpvBackend:
         opts = [
             ('vo', 'libmpv'),
             ('hwdec', 'auto-copy'),
+            ('audio-client-name', 'link-downloader-hanime'),
             ('keep-open', 'yes'),
             ('ytdl', 'no'),
             ('osc', 'no'),
@@ -330,6 +331,18 @@ class MpvBackend:
 
     def set_muted(self, muted: bool) -> None:
         self._set_flag('mute', muted)
+        if not muted:
+            self._set_flag('ao-mute', False)
+
+    def ensure_audio_active(self) -> None:
+        """若系统音频流（PipeWire/PulseAudio）被历史记忆静音或音量归零，自动解除以便正常发声。"""
+        if not self._ctx:
+            return
+        if self._get_flag('ao-mute', False):
+            self._set_flag('ao-mute', False)
+        ao_vol = self._get_double('ao-volume', -1.0)
+        if 0.0 <= ao_vol < 1.0:
+            self._set_double('ao-volume', 100.0)
 
     def set_speed(self, speed: float) -> None:
         self._set_double('speed', max(0.25, min(10.0, float(speed))))
@@ -593,36 +606,38 @@ class _VideoSurface(QOpenGLWidget):
         super().keyPressEvent(event)
 
 
-class _FullscreenWindow(QWidget):
-    """用于全屏播放的顶层容器窗口。"""
+class _FullscreenHostFilter(QObject):
+    """全屏期间挂载在宿主顶层窗口上的事件过滤器：同步铺满尺寸并响应 Esc/快捷键。
 
-    exit_requested = Signal()
+    始终停留在同一个顶层窗口内全屏，避免重挂 QOpenGLWidget 销毁 OpenGL 上下文导致黑屏。
+    """
 
-    def __init__(self, key_handler: Callable[[QKeyEvent], bool]):
-        super().__init__(None, Qt.Window)
+    def __init__(
+        self,
+        host_win: QWidget,
+        inner: QWidget,
+        on_exit: Callable[[], None],
+        key_handler: Callable[[QKeyEvent], bool],
+    ):
+        super().__init__(host_win)
+        self._host_win = host_win
+        self._inner = inner
+        self._on_exit = on_exit
         self._key_handler = key_handler
-        self.setWindowTitle('Hanime 播放器')
-        pal = self.palette()
-        pal.setColor(QPalette.Window, QColor('#000000'))
-        self.setPalette(pal)
-        self.setAutoFillBackground(True)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(0)
 
-    def keyPressEvent(self, event: QKeyEvent) -> None:
-        if event.key() == Qt.Key_Escape:
-            self.exit_requested.emit()
-            event.accept()
-            return
-        if self._key_handler(event):
-            event.accept()
-            return
-        super().keyPressEvent(event)
-
-    def closeEvent(self, event) -> None:
-        self.exit_requested.emit()
-        event.ignore()
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if obj is self._host_win:
+            etype = event.type()
+            if etype in (QEvent.Resize, QEvent.WindowStateChange):
+                self._inner.setGeometry(self._host_win.rect())
+                self._inner.raise_()
+            elif etype == QEvent.KeyPress:
+                if event.key() == Qt.Key_Escape:
+                    self._on_exit()
+                    return True
+                if self._key_handler(event):
+                    return True
+        return False
 
 
 class EmbeddedPlayerWidget(QFrame):
@@ -660,7 +675,10 @@ class EmbeddedPlayerWidget(QFrame):
         self._seeking = False
         self._eof_emitted = False
         self._fullscreen = False
-        self._fs_win: _FullscreenWindow | None = None
+        self._fs_host: QWidget | None = None
+        self._fs_filter: _FullscreenHostFilter | None = None
+        self._fs_prev_state: Qt.WindowStates = Qt.WindowNoState
+        self._audio_checked = False
         self._volume = 100
         self._muted = False
         self._speed = 1.0
@@ -955,6 +973,7 @@ class EmbeddedPlayerWidget(QFrame):
             self._play_btn.setText('▶ 播放')
             return
         self._loaded = True
+        self._audio_checked = False
         self._status_label.setText('缓冲中…')
         self._play_btn.setText('▶ 播放' if paused else '⏸ 暂停')
         self._surface.overlay.set_visual_state(show_poster=False, show_play_icon=paused)
@@ -1013,9 +1032,6 @@ class EmbeddedPlayerWidget(QFrame):
     def shutdown(self) -> None:
         self.stop(emit_progress=False)
         self._surface.detach_backend()
-        if self._fs_win is not None:
-            self._fs_win.deleteLater()
-            self._fs_win = None
         if self._backend is not None:
             self._backend.shutdown()
             self._backend = None
@@ -1121,14 +1137,25 @@ class EmbeddedPlayerWidget(QFrame):
     def enter_fullscreen(self) -> None:
         if self._fullscreen:
             return
-        if self._fs_win is None:
-            self._fs_win = _FullscreenWindow(self.handle_key_event)
-            self._fs_win.exit_requested.connect(self.exit_fullscreen)
+        top = self.window()
+        if top is None:
+            return
         self._fullscreen = True
+        self._fs_host = top
+        self._fs_prev_state = top.windowState()
         self._fs_btn.setText('退出全屏')
+
         self._outer_layout.removeWidget(self._inner)
-        self._fs_win.layout().addWidget(self._inner)
-        self._fs_win.showFullScreen()
+        self._inner.setParent(top)
+        self._inner.setGeometry(top.rect())
+        self._inner.show()
+        self._inner.raise_()
+
+        self._fs_filter = _FullscreenHostFilter(top, self._inner, self.exit_fullscreen, self.handle_key_event)
+        top.installEventFilter(self._fs_filter)
+        top.showFullScreen()
+        self._inner.setGeometry(top.rect())
+        self._inner.raise_()
         self._surface.setFocus()
 
     def exit_fullscreen(self) -> None:
@@ -1136,13 +1163,27 @@ class EmbeddedPlayerWidget(QFrame):
             return
         self._fullscreen = False
         self._fs_btn.setText('全屏')
-        if self._fs_win is not None:
-            self._fs_win.layout().removeWidget(self._inner)
-            self._fs_win.hide()
+        top = self._fs_host
+        self._fs_host = None
+        if top is not None:
+            if self._fs_filter is not None:
+                top.removeEventFilter(self._fs_filter)
+                self._fs_filter.deleteLater()
+                self._fs_filter = None
+            if self._fs_prev_state & Qt.WindowMaximized:
+                top.showMaximized()
+            else:
+                top.showNormal()
+        self._inner.setParent(self)
         self._outer_layout.addWidget(self._inner)
         self._inner.show()
+        self._surface.setFocus()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
+        if self._fullscreen and event.key() == Qt.Key_Escape:
+            self.exit_fullscreen()
+            event.accept()
+            return
         if self.handle_key_event(event):
             event.accept()
             return
@@ -1194,6 +1235,9 @@ class EmbeddedPlayerWidget(QFrame):
         st: PlayerState = self._backend.poll_state()
         if st.duration > 0:
             self._duration = st.duration
+            if not self._audio_checked and not self._muted and hasattr(self._backend, 'ensure_audio_active'):
+                self._audio_checked = True
+                self._backend.ensure_audio_active()
         if st.time_pos >= 0:
             self._position = st.time_pos
 
