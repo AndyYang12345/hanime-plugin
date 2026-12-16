@@ -239,13 +239,20 @@ class HanimeClient:
         return sd
 
     def verify_in_browser(self, *, browser: str = 'Chrome') -> SessionData | None:
-        """打开宿主验证窗口让用户人工通过 Cloudflare（必须在 UI 线程调用）。用户取消返回 None。"""
+        """打开宿主验证窗口让用户人工通过 Cloudflare。用户取消返回 None。"""
+        platform = str(getattr(self.context, 'platform', 'desktop') or 'desktop')
+        if platform != 'desktop':
+            msg = '请在打开的页面中等待 Hanime1 完成 Cloudflare 验证并正常显示首页，然后点击右上角「完成」。'
+            target_browser = 'WebView'
+        else:
+            msg = '请在打开的浏览器窗口中等待 Hanime1 完成 Cloudflare 验证并正常显示首页，然后关闭该浏览器窗口。'
+            target_browser = browser
         capture = self.context.web.capture_site(
             parse.HOME_URL,
             profile='main',
             title='Hanime 站点验证',
-            message='请在打开的浏览器窗口中等待 Hanime1 完成 Cloudflare 验证并正常显示首页，然后关闭该浏览器窗口。',
-            browser=browser,
+            message=msg,
+            browser=target_browser,
         )
         if capture is None:
             return None
@@ -341,10 +348,32 @@ class HanimeClient:
         with self._lock:
             self._cache.clear()
 
+    def _use_host_web_fetch(self) -> bool:
+        """移动端（Android / 鸿蒙）优先使用宿主 WebView 发起请求，无需 curl_cffi 扩展。"""
+        web = getattr(self.context, 'web', None)
+        return bool(web is not None and getattr(web, 'supports_fetch', False))
+
     def _fetch_html(self, url: str, *, referer: str = parse.HOME_URL, timeout: float = 25.0) -> str:
         sd = self.session_data
         if sd is None or not sd.cookies:
             raise VerificationRequiredError('尚未完成 Hanime 站点验证，请点击「站点验证」完成 Cloudflare 验证。')
+
+        if self._use_host_web_fetch():
+            headers = {'Referer': referer} if referer else {}
+            try:
+                resp = self.context.web.fetch(url, headers=headers, timeout=timeout, binary=False)
+            except Exception as e:  # noqa: BLE001
+                self.context.log.warning(f'WebView 请求页面失败：{sanitize_error(e)}')
+                raise HanimeClientError(f'无法连接 Hanime1，请检查网络或代理设置（{sanitize_error(e)}）') from None
+            status = int(getattr(resp, 'status', 0) or 0)
+            html = str(getattr(resp, 'text', '') or '')
+            if parse.is_challenge_html(html):
+                raise VerificationRequiredError('Cloudflare 验证已失效或被拦截，请重新点击「站点验证」。')
+            if status in (403, 429, 503):
+                raise VerificationRequiredError(f'站点拒绝访问（HTTP {status}），请重新完成站点验证。')
+            if status >= 400 or (status == 0 and not html):
+                raise HanimeClientError(f'页面加载失败（HTTP {status}）')
+            return html
 
         proxy = self.proxy
         http = self._get_http(sd.user_agent, proxy)
@@ -434,12 +463,23 @@ class HanimeClient:
                 self._image_cache.move_to_end(url)
                 return cached
         try:
-            http = self._get_http(self.user_agent, self.proxy)
-            headers = self._base_headers(self.user_agent, referer=parse.HOME_URL)
-            resp = http.get(url, headers=headers, timeout=timeout)
-            if int(getattr(resp, 'status_code', 0) or 0) != 200:
-                return None
-            data = bytes(getattr(resp, 'content', b'') or b'')
+            if self._use_host_web_fetch():
+                resp = self.context.web.fetch(
+                    url,
+                    headers={'Referer': parse.HOME_URL, 'User-Agent': self.user_agent},
+                    timeout=timeout,
+                    binary=True,
+                )
+                if int(getattr(resp, 'status', 0) or 0) != 200:
+                    return None
+                data = bytes(getattr(resp, 'content', b'') or b'')
+            else:
+                http = self._get_http(self.user_agent, self.proxy)
+                headers = self._base_headers(self.user_agent, referer=parse.HOME_URL)
+                resp = http.get(url, headers=headers, timeout=timeout)
+                if int(getattr(resp, 'status_code', 0) or 0) != 200:
+                    return None
+                data = bytes(getattr(resp, 'content', b'') or b'')
             if not data:
                 return None
         except Exception:  # noqa: BLE001
