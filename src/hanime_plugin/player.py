@@ -1,22 +1,34 @@
-"""Hanime 插件内置播放器（基于系统 libmpv.so.2，零额外 Python 依赖）。
+"""Hanime 插件内置播放器（基于 QOpenGLWidget + libmpv Render API，零额外 Python 依赖）。
 
-在 X11 上通过原生窗口句柄（wid）直接嵌入 Qt 界面，支持：
-- 自定义 User-Agent / Referer / HTTP 代理流式播放与拖动定位
-- 无缝切换清晰度（保留当前播放进度）
-- 断点续播（对接观看历史）与播放结束信号（对接观看列表自动连播）
-- 零重建全屏切换与键盘快捷键（Space / 左右快进退 / 上下音量 / F / M / Esc）
-- 缺少 libmpv 或 offscreen 环境时自动降级，不影响外部播放与测试
+采用开源 Qt+mpv 播放器（Haruna / mpvqt / Jellyfin Media Player）通用的 `vo=libmpv` + OpenGL FBO 渲染方案：
+- 画面完全由 Qt 原生控件承载，不创建抢占事件的 X11 子窗口，单击暂停/播放、双击全屏、滚轮与快捷键 100% 可靠
+- 兼容 X11 与 Wayland，滚动容器内无裁剪撕裂
+- 未起播与暂停时在画面正中绘制经典的半透明圆形向右三角形（▶），无多余文字按钮
+- 支持自定义 User-Agent / Referer / HTTP 代理、无缝切换清晰度、断点续播、观看列表连播、全屏与 Alt+数字整数倍速
 """
 from __future__ import annotations
 
 import ctypes
 import locale
 import os
+import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QKeyEvent, QPalette, QPixmap
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QKeyEvent,
+    QOpenGLContext,
+    QPainter,
+    QPainterPath,
+    QPalette,
+    QPen,
+    QPixmap,
+    QPolygonF,
+)
+from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -24,7 +36,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QSlider,
-    QStackedWidget,
     QStyle,
     QVBoxLayout,
     QWidget,
@@ -38,6 +49,14 @@ MPV_FORMAT_FLAG = 3
 MPV_FORMAT_INT64 = 4
 MPV_FORMAT_DOUBLE = 5
 
+MPV_RENDER_PARAM_API_TYPE = 1
+MPV_RENDER_PARAM_OPENGL_INIT_PARAMS = 2
+MPV_RENDER_PARAM_OPENGL_FBO = 3
+MPV_RENDER_PARAM_FLIP_Y = 4
+
+_GET_PROC_ADDR_FN = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)
+_UPDATE_CB_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+
 _MPV_LIB_NAMES = (
     'libmpv.so.2',
     'libmpv.so.1',
@@ -46,6 +65,29 @@ _MPV_LIB_NAMES = (
     'libmpv.2.dylib',
     'libmpv.dylib',
 )
+
+
+class _MpvOpenGLInitParams(ctypes.Structure):
+    _fields_ = [
+        ('get_proc_address', _GET_PROC_ADDR_FN),
+        ('get_proc_address_ctx', ctypes.c_void_p),
+    ]
+
+
+class _MpvOpenGLFbo(ctypes.Structure):
+    _fields_ = [
+        ('fbo', ctypes.c_int),
+        ('w', ctypes.c_int),
+        ('h', ctypes.c_int),
+        ('internal_format', ctypes.c_int),
+    ]
+
+
+class _MpvRenderParam(ctypes.Structure):
+    _fields_ = [
+        ('type', ctypes.c_int),
+        ('data', ctypes.c_void_p),
+    ]
 
 
 @dataclass(frozen=True)
@@ -66,7 +108,7 @@ def _load_mpv_library() -> ctypes.CDLL | None:
     for name in _MPV_LIB_NAMES:
         try:
             lib = ctypes.CDLL(name)
-            if hasattr(lib, 'mpv_create') and hasattr(lib, 'mpv_initialize'):
+            if hasattr(lib, 'mpv_create') and hasattr(lib, 'mpv_render_context_create'):
                 return lib
         except OSError:
             continue
@@ -80,9 +122,9 @@ def mpv_available() -> bool:
 
 
 class MpvBackend:
-    """libmpv C API 轻量 ctypes 封装。"""
+    """libmpv C API + Render Context 轻量 ctypes 封装（vo=libmpv）。"""
 
-    def __init__(self, wid: int):
+    def __init__(self, _wid: int = 0):
         lib = _load_mpv_library()
         if lib is None:
             raise RuntimeError('未找到系统 libmpv 动态库')
@@ -99,11 +141,13 @@ class MpvBackend:
         if not ctx:
             raise RuntimeError('mpv_create 失败')
         self._ctx: int | None = int(ctx)
+        self._render_ctx: int | None = None
+        self._get_proc_cb: Any = None
+        self._update_cb: Any = None
 
         opts = [
-            ('wid', str(int(wid))),
-            ('vo', 'gpu,x11'),
-            ('hwdec', 'auto-safe'),
+            ('vo', 'libmpv'),
+            ('hwdec', 'auto-copy'),
             ('keep-open', 'yes'),
             ('ytdl', 'no'),
             ('osc', 'no'),
@@ -139,6 +183,70 @@ class MpvBackend:
         lib.mpv_command.restype = ctypes.c_int
         lib.mpv_terminate_destroy.argtypes = [ctypes.c_void_p]
         lib.mpv_terminate_destroy.restype = None
+
+        lib.mpv_render_context_create.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.POINTER(_MpvRenderParam)
+        ]
+        lib.mpv_render_context_create.restype = ctypes.c_int
+        lib.mpv_render_context_set_update_callback.argtypes = [ctypes.c_void_p, _UPDATE_CB_FN, ctypes.c_void_p]
+        lib.mpv_render_context_set_update_callback.restype = None
+        lib.mpv_render_context_render.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MpvRenderParam)]
+        lib.mpv_render_context_render.restype = ctypes.c_int
+        lib.mpv_render_context_free.argtypes = [ctypes.c_void_p]
+        lib.mpv_render_context_free.restype = None
+
+    # ------------------------------------------------------------ OpenGL Render Context
+
+    def attach_gl(self, get_proc_address: Callable[[bytes], int], on_update: Callable[[], None]) -> bool:
+        if not self._ctx:
+            return False
+        self.detach_gl()
+
+        def _proc(_ctx: Any, name: bytes) -> int:
+            return int(get_proc_address(name) or 0)
+
+        def _upd(_ctx: Any) -> None:
+            on_update()
+
+        self._get_proc_cb = _GET_PROC_ADDR_FN(_proc)
+        self._update_cb = _UPDATE_CB_FN(_upd)
+        init_p = _MpvOpenGLInitParams(self._get_proc_cb, None)
+        api_str = ctypes.create_string_buffer(b'opengl')
+        params = (_MpvRenderParam * 3)(
+            _MpvRenderParam(MPV_RENDER_PARAM_API_TYPE, ctypes.cast(api_str, ctypes.c_void_p)),
+            _MpvRenderParam(MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, ctypes.cast(ctypes.byref(init_p), ctypes.c_void_p)),
+            _MpvRenderParam(0, None),
+        )
+        out = ctypes.c_void_p()
+        rc = self._lib.mpv_render_context_create(ctypes.byref(out), self._ctx, params)
+        if rc < 0 or not out.value:
+            return False
+        self._render_ctx = int(out.value)
+        self._lib.mpv_render_context_set_update_callback(self._render_ctx, self._update_cb, None)
+        return True
+
+    def render_gl(self, fbo_id: int, width: int, height: int) -> None:
+        if not self._render_ctx:
+            return
+        fbo = _MpvOpenGLFbo(int(fbo_id), max(1, int(width)), max(1, int(height)), 0)
+        flip = ctypes.c_int(1)
+        params = (_MpvRenderParam * 3)(
+            _MpvRenderParam(MPV_RENDER_PARAM_OPENGL_FBO, ctypes.cast(ctypes.byref(fbo), ctypes.c_void_p)),
+            _MpvRenderParam(MPV_RENDER_PARAM_FLIP_Y, ctypes.cast(ctypes.byref(flip), ctypes.c_void_p)),
+            _MpvRenderParam(0, None),
+        )
+        self._lib.mpv_render_context_render(self._render_ctx, params)
+
+    def detach_gl(self) -> None:
+        rctx = self._render_ctx
+        self._render_ctx = None
+        if rctx:
+            try:
+                self._lib.mpv_render_context_free(rctx)
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ------------------------------------------------------------ 播放控制
 
     def _cmd(self, *args: str) -> int:
         if not self._ctx:
@@ -243,6 +351,7 @@ class MpvBackend:
         )
 
     def shutdown(self) -> None:
+        self.detach_gl()
         ctx = self._ctx
         self._ctx = None
         if ctx:
@@ -267,23 +376,125 @@ class _ClickSlider(QSlider):
         super().mousePressEvent(event)
 
 
-class _VideoSurface(QWidget):
-    """承载 libmpv 渲染的原生黑色画布（区分单击暂停与双击全屏）。"""
+class _CanvasOverlay(QWidget):
+    """画布覆盖层：未起播时画封面 + 居中经典 ▶ 三角形；暂停时在画面上画 ▶；切倍速时短暂显示 OSD。"""
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_NoSystemBackground)
+
+        self._poster: QPixmap | None = None
+        self._show_poster = True
+        self._show_play_icon = True
+        self._osd_text = ''
+        self._osd_timer = QTimer(self)
+        self._osd_timer.setSingleShot(True)
+        self._osd_timer.timeout.connect(self._clear_osd)
+
+    def set_poster(self, pix: QPixmap | None) -> None:
+        self._poster = pix if (pix is not None and not pix.isNull()) else None
+        self.update()
+
+    def set_visual_state(self, *, show_poster: bool, show_play_icon: bool) -> None:
+        if self._show_poster == show_poster and self._show_play_icon == show_play_icon:
+            return
+        self._show_poster = show_poster
+        self._show_play_icon = show_play_icon
+        self.update()
+
+    def flash_osd(self, text: str, duration_ms: int = 1200) -> None:
+        self._osd_text = text
+        self._osd_timer.start(duration_ms)
+        self.update()
+
+    def _clear_osd(self) -> None:
+        self._osd_text = ''
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return
+
+        # 未起播时绘制暗底 + 居中封面图
+        if self._show_poster:
+            p.fillRect(self.rect(), QColor('#0d0d0d'))
+            if self._poster is not None:
+                scaled = self._poster.scaled(w, h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                x = (w - scaled.width()) // 2
+                y = (h - scaled.height()) // 2
+                p.drawPixmap(x, y, scaled)
+                # 轻度暗角提升中央播放三角形对比度
+                p.fillRect(self.rect(), QColor(0, 0, 0, 56))
+
+        # 经典居中圆形向右三角形（▶）
+        if self._show_play_icon:
+            r = min(34.0, max(24.0, min(w, h) * 0.085))
+            cx, cy = w * 0.5, h * 0.5
+            circle = QRectF(cx - r, cy - r, r * 2.0, r * 2.0)
+
+            p.setBrush(QColor(15, 15, 15, 168))
+            p.setPen(QPen(QColor(255, 255, 255, 195), 2.0))
+            p.drawEllipse(circle)
+
+            # 视觉居中偏移（向右微偏 2px，符合三角形重心视觉）
+            tri_r = r * 0.42
+            ox = cx + r * 0.08
+            poly = QPolygonF([
+                QPointF(ox - tri_r * 0.72, cy - tri_r * 0.92),
+                QPointF(ox - tri_r * 0.72, cy + tri_r * 0.92),
+                QPointF(ox + tri_r * 1.05, cy),
+            ])
+            path = QPainterPath()
+            path.addPolygon(poly)
+            path.closeSubpath()
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(255, 255, 255, 240))
+            p.drawPath(path)
+
+        # 倍速/状态短暂 OSD 提示
+        if self._osd_text:
+            font = QFont(self.font())
+            font.setPointSize(14)
+            font.setBold(True)
+            p.setFont(font)
+            fm = p.fontMetrics()
+            tw = fm.horizontalAdvance(self._osd_text)
+            th = fm.height()
+            box_w = tw + 28
+            box_h = th + 14
+            box = QRectF((w - box_w) * 0.5, 22.0, box_w, box_h)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(18, 18, 18, 188))
+            p.drawRoundedRect(box, 10.0, 10.0)
+            p.setPen(QColor('#ffffff'))
+            p.drawText(box, Qt.AlignCenter, self._osd_text)
+
+
+class _VideoSurface(QOpenGLWidget):
+    """基于 QOpenGLWidget 的视频画布：Qt 原生接收所有鼠标/键盘事件，彻底解决 X11 吃点击问题。"""
 
     clicked = Signal()
     double_clicked = Signal()
+    _frame_ready = Signal()
 
     def __init__(self, key_handler: Callable[[QKeyEvent], bool], parent: QWidget | None = None):
         super().__init__(parent)
         self._key_handler = key_handler
-        self.setAttribute(Qt.WA_DontCreateNativeAncestors)
-        self.setAttribute(Qt.WA_NativeWindow)
-        self.setAutoFillBackground(True)
-        pal = self.palette()
-        pal.setColor(QPalette.Window, QColor('#000000'))
-        self.setPalette(pal)
+        self._backend: Any = None
+        self._gl_ready = False
+        self._connected_gl_ctx: Any = None
         self.setMinimumHeight(360)
+        self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.StrongFocus)
+
+        self.overlay = _CanvasOverlay(self)
+        self._frame_ready.connect(self.update, Qt.QueuedConnection)
 
         # 单击延迟 220ms 触发，若期间收到双击则取消单击，避免双击全屏时误暂停
         self._click_timer = QTimer(self)
@@ -291,16 +502,88 @@ class _VideoSurface(QWidget):
         self._click_timer.setInterval(220)
         self._click_timer.timeout.connect(self.clicked.emit)
 
+    def set_backend(self, backend: Any) -> None:
+        if self._backend is backend:
+            return
+        self.detach_backend()
+        self._backend = backend
+        if self._gl_ready and backend is not None and hasattr(backend, 'attach_gl'):
+            self.makeCurrent()
+            self._attach_gl_current()
+            self.doneCurrent()
+            self.update()
+
+    def detach_backend(self) -> None:
+        if self._backend is not None and hasattr(self._backend, 'detach_gl'):
+            if self._gl_ready and self.context() is not None:
+                try:
+                    self.makeCurrent()
+                    self._backend.detach_gl()
+                    self.doneCurrent()
+                except Exception:  # noqa: BLE001
+                    self._backend.detach_gl()
+            else:
+                self._backend.detach_gl()
+        self._backend = None
+
+    def _attach_gl_current(self) -> None:
+        if self._backend is None or not hasattr(self._backend, 'attach_gl'):
+            return
+
+        def _get_proc(name: bytes) -> int:
+            glctx = QOpenGLContext.currentContext()
+            if glctx is None:
+                return 0
+            return int(glctx.getProcAddress(name))
+
+        self._backend.attach_gl(_get_proc, self._frame_ready.emit)
+
+    def initializeGL(self) -> None:
+        self._gl_ready = True
+        glctx = self.context()
+        if glctx is not None and glctx is not self._connected_gl_ctx:
+            self._connected_gl_ctx = glctx
+            glctx.aboutToBeDestroyed.connect(self._on_gl_about_to_destroy)
+        if self._backend is not None and hasattr(self._backend, 'attach_gl'):
+            self._attach_gl_current()
+
+    def _on_gl_about_to_destroy(self) -> None:
+        if self._backend is not None and hasattr(self._backend, 'detach_gl'):
+            try:
+                self.makeCurrent()
+                self._backend.detach_gl()
+                self.doneCurrent()
+            except Exception:  # noqa: BLE001
+                self._backend.detach_gl()
+        self._connected_gl_ctx = None
+        self._gl_ready = False
+
+    def paintGL(self) -> None:
+        if self._backend is not None and hasattr(self._backend, 'render_gl'):
+            dpr = self.devicePixelRatioF()
+            w = max(1, int(round(self.width() * dpr)))
+            h = max(1, int(round(self.height() * dpr)))
+            self._backend.render_gl(int(self.defaultFramebufferObject()), w, h)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.overlay.setGeometry(self.rect())
+        self.overlay.raise_()
+
     def mousePressEvent(self, event) -> None:
         self.setFocus()
         if event.button() == Qt.LeftButton:
             self._click_timer.start()
+            event.accept()
+            return
         super().mousePressEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
             self._click_timer.stop()
             self.double_clicked.emit()
+            event.accept()
+            return
         super().mouseDoubleClickEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
@@ -310,65 +593,8 @@ class _VideoSurface(QWidget):
         super().keyPressEvent(event)
 
 
-class _ReadyCover(QWidget):
-    """进入详情页后未点击播放前的封面等待视图（点击画面或按钮才开始加载播放）。"""
-
-    play_requested = Signal()
-
-    def __init__(self, parent: QWidget | None = None):
-        super().__init__(parent)
-        self.setMinimumHeight(360)
-        self.setCursor(Qt.PointingHandCursor)
-        self.setAutoFillBackground(True)
-        pal = self.palette()
-        pal.setColor(QPalette.Window, QColor('#121212'))
-        self.setPalette(pal)
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 16, 16, 16)
-        lay.setSpacing(10)
-        lay.setAlignment(Qt.AlignCenter)
-
-        self._poster = QLabel('')
-        self._poster.setAlignment(Qt.AlignCenter)
-        self._poster.setMaximumHeight(240)
-        self._poster.hide()
-        lay.addWidget(self._poster, 0, Qt.AlignCenter)
-
-        self._btn = QPushButton('▶  点击开始播放')
-        self._btn.setObjectName('hanimePrimaryBtn')
-        self._btn.setMinimumSize(176, 42)
-        self._btn.setCursor(Qt.PointingHandCursor)
-        self._btn.clicked.connect(self.play_requested.emit)
-        lay.addWidget(self._btn, 0, Qt.AlignCenter)
-
-        self._hint = QLabel('单击画面暂停/播放 · 双击全屏 · Alt+数字切整数倍速')
-        self._hint.setStyleSheet('color: #c8c6be; font-size: 12px; background: transparent;')
-        self._hint.setAlignment(Qt.AlignCenter)
-        lay.addWidget(self._hint, 0, Qt.AlignCenter)
-
-    def set_poster(self, pix: QPixmap | None) -> None:
-        if pix is not None and not pix.isNull():
-            scaled = pix.scaled(460, 240, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            self._poster.setPixmap(scaled)
-            self._poster.show()
-        else:
-            self._poster.clear()
-            self._poster.hide()
-
-    def set_resume_hint(self, text: str) -> None:
-        base = '单击画面暂停/播放 · 双击全屏 · Alt+数字切整数倍速'
-        self._hint.setText(f'{text}  |  {base}' if text else base)
-
-    def mouseReleaseEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
-            self.play_requested.emit()
-            return
-        super().mouseReleaseEvent(event)
-
-
 class _FullscreenWindow(QWidget):
-    """用于零重建全屏播放的顶层容器窗口。"""
+    """用于全屏播放的顶层容器窗口。"""
 
     exit_requested = Signal()
 
@@ -400,7 +626,7 @@ class _FullscreenWindow(QWidget):
 
 
 class EmbeddedPlayerWidget(QFrame):
-    """内置播放器组件：视频画面 + 控制栏 + 清晰度切换 + 全屏 + 续播提示。"""
+    """内置播放器组件：QOpenGLWidget 视频画面 + 居中播放三角 + 控制栏 + 全屏 + 快捷键。"""
 
     progress_updated = Signal(float, float, str)   # position, duration, quality_label
     playback_finished = Signal()
@@ -429,6 +655,7 @@ class EmbeddedPlayerWidget(QFrame):
         self._proxy = ''
         self._duration = 0.0
         self._position = 0.0
+        self._pending_start_sec = 0.0
         self._last_reported_pos = -10.0
         self._seeking = False
         self._eof_emitted = False
@@ -438,7 +665,6 @@ class EmbeddedPlayerWidget(QFrame):
         self._muted = False
         self._speed = 1.0
         self._loaded = False
-        self._pending_start_sec = 0.0
         self._osd_until = 0.0
         self._osd_text = ''
 
@@ -460,17 +686,11 @@ class EmbeddedPlayerWidget(QFrame):
         il.setContentsMargins(0, 0, 0, 0)
         il.setSpacing(0)
 
-        # 画布栈：未开始播放前显示封面点击播放，开始播放后切到 libmpv 原生画布
-        self._canvas_stack = QStackedWidget(self._inner)
-        self._ready_cover = _ReadyCover(self._canvas_stack)
-        self._ready_cover.play_requested.connect(self.start_playback)
-        self._surface = _VideoSurface(self.handle_key_event, self._canvas_stack)
+        # 单一原生 Qt 视频画布（内置封面与居中 ▶ 覆盖层）
+        self._surface = _VideoSurface(self.handle_key_event, self._inner)
         self._surface.clicked.connect(self.toggle_pause)
         self._surface.double_clicked.connect(self.toggle_fullscreen)
-        self._canvas_stack.addWidget(self._ready_cover)
-        self._canvas_stack.addWidget(self._surface)
-        self._canvas_stack.setCurrentWidget(self._ready_cover)
-        il.addWidget(self._canvas_stack, 1)
+        il.addWidget(self._surface, 1)
 
         self._fallback_banner = QLabel('')
         self._fallback_banner.setObjectName('hanimeSub')
@@ -607,15 +827,15 @@ class EmbeddedPlayerWidget(QFrame):
         if self._backend_error:
             return None
         try:
-            wid = int(self._surface.winId())
             if self._backend_factory is not None:
-                self._backend = self._backend_factory(wid)
+                self._backend = self._backend_factory(0)
             elif mpv_available():
-                self._backend = MpvBackend(wid)
+                self._backend = MpvBackend()
             else:
                 self._backend_error = '当前环境不可用内置播放（未检测到 libmpv 或处于无界面模式），可使用「外部播放」。'
                 self._show_fallback(self._backend_error)
                 return None
+            self._surface.set_backend(self._backend)
             self._backend.set_volume(self._volume)
             self._backend.set_muted(self._muted)
             self._backend.set_speed(self._speed)
@@ -626,12 +846,12 @@ class EmbeddedPlayerWidget(QFrame):
             return None
 
     def _show_fallback(self, msg: str) -> None:
-        self._canvas_stack.hide()
+        self._surface.hide()
         self._fallback_banner.setText(msg)
         self._fallback_banner.show()
 
     def set_poster_pixmap(self, pix: QPixmap | None) -> None:
-        self._ready_cover.set_poster(pix)
+        self._surface.overlay.set_poster(pix)
 
     def set_playlist_nav(self, *, visible: bool, has_prev: bool = False, has_next: bool = False) -> None:
         self._prev_btn.setVisible(visible)
@@ -660,7 +880,7 @@ class EmbeddedPlayerWidget(QFrame):
         self._last_reported_pos = -10.0
         self._eof_emitted = False
         self._loaded = False
-        self._ready_cover.set_poster(None)
+        self._surface.overlay.set_poster(None)
 
         self._quality_combo.blockSignals(True)
         self._quality_combo.clear()
@@ -683,10 +903,8 @@ class EmbeddedPlayerWidget(QFrame):
         if start_sec >= 5.0:
             self._resume_label.setText(f'将从上次观看位置 {format_time(start_sec)} 继续播放')
             self._resume_bar.show()
-            self._ready_cover.set_resume_hint(f'上次看到 {format_time(start_sec)}')
         else:
             self._resume_bar.hide()
-            self._ready_cover.set_resume_hint('')
 
         if autoplay:
             self.start_playback()
@@ -695,23 +913,23 @@ class EmbeddedPlayerWidget(QFrame):
             if self._backend is not None:
                 self._backend.stop()
             self._fallback_banner.hide()
-            self._canvas_stack.show()
-            self._canvas_stack.setCurrentWidget(self._ready_cover)
+            self._surface.show()
+            self._surface.overlay.set_visual_state(show_poster=True, show_play_icon=True)
             self._seek_slider.setValue(0)
             self._time_label.setText(f'{format_time(self._pending_start_sec)} / 00:00')
             self._play_btn.setText('▶ 播放')
-            self._status_label.setText('就绪（点击画面或播放开始）')
+            self._status_label.setText('')
         return self._current_source
 
     def start_playback(self) -> None:
-        """用户手动点击开始播放（或连播自动触发）。"""
+        """用户点击画面/播放按钮开始播放（或连播自动触发）。"""
         if self._current_source is None:
             return
         if self._loaded:
             self.toggle_pause()
             return
-        self._canvas_stack.show()
-        self._canvas_stack.setCurrentWidget(self._surface)
+        self._surface.show()
+        self._surface.overlay.set_visual_state(show_poster=False, show_play_icon=False)
         self._start_stream(self._current_source, start_sec=self._pending_start_sec, paused=False)
         self._surface.setFocus()
 
@@ -722,13 +940,9 @@ class EmbeddedPlayerWidget(QFrame):
         pos = self._position if keep_position else 0.0
         self._current_source = source
         self._pending_start_sec = pos
-        if self._loaded:
-            self._canvas_stack.setCurrentWidget(self._surface)
-            self._start_stream(source, start_sec=pos, paused=False)
-        else:
-            # 尚未开始播放时切换清晰度，直接开始或保留待播清晰度由用户点「内置播放」时触发
-            self._canvas_stack.setCurrentWidget(self._surface)
-            self._start_stream(source, start_sec=pos, paused=False)
+        self._surface.show()
+        self._surface.overlay.set_visual_state(show_poster=False, show_play_icon=False)
+        self._start_stream(source, start_sec=pos, paused=False)
         self.quality_changed.emit(source)
 
     def _start_stream(self, source: parse.HanimeSource, *, start_sec: float = 0.0, paused: bool = False) -> None:
@@ -743,6 +957,7 @@ class EmbeddedPlayerWidget(QFrame):
         self._loaded = True
         self._status_label.setText('缓冲中…')
         self._play_btn.setText('▶ 播放' if paused else '⏸ 暂停')
+        self._surface.overlay.set_visual_state(show_poster=False, show_play_icon=paused)
         backend.load(
             source.url,
             user_agent=self._user_agent,
@@ -776,6 +991,7 @@ class EmbeddedPlayerWidget(QFrame):
             self._backend.seek_absolute(0.0)
             self._backend.set_paused(False)
             self._play_btn.setText('⏸ 暂停')
+            self._surface.overlay.set_visual_state(show_poster=False, show_play_icon=False)
             return
         self._backend.toggle_pause()
         self._poll()
@@ -790,11 +1006,13 @@ class EmbeddedPlayerWidget(QFrame):
             self.exit_fullscreen()
         if self._backend is not None:
             self._backend.stop()
+        self._surface.overlay.set_visual_state(show_poster=True, show_play_icon=True)
         self._play_btn.setText('▶ 播放')
         self._status_label.setText('')
 
     def shutdown(self) -> None:
         self.stop(emit_progress=False)
+        self._surface.detach_backend()
         if self._fs_win is not None:
             self._fs_win.deleteLater()
             self._fs_win = None
@@ -808,10 +1026,10 @@ class EmbeddedPlayerWidget(QFrame):
         self._resume_bar.hide()
         self._position = 0.0
         self._pending_start_sec = 0.0
-        self._ready_cover.set_resume_hint('')
         if self._loaded and self._backend is not None:
             self._backend.seek_absolute(0.0)
             self._backend.set_paused(False)
+            self._surface.overlay.set_visual_state(show_poster=False, show_play_icon=False)
         elif self._current_source is not None:
             self.start_playback()
 
@@ -825,12 +1043,10 @@ class EmbeddedPlayerWidget(QFrame):
                 self.quality_changed.emit(src)
 
     def set_speed(self, speed: float, *, show_hint: bool = False) -> None:
-        import time
         spd = max(0.25, min(10.0, float(speed)))
         self._speed = spd
         if self._backend is not None:
             self._backend.set_speed(spd)
-        # 同步倍速下拉框（不存在则动态加入，如 Alt+5..9）
         idx = next(
             (i for i in range(self._speed_combo.count()) if abs(float(self._speed_combo.itemData(i) or 0) - spd) < 1e-3),
             -1,
@@ -845,6 +1061,7 @@ class EmbeddedPlayerWidget(QFrame):
             self._osd_text = f'倍速 {spd:g}x'
             self._osd_until = time.monotonic() + 1.5
             self._status_label.setText(self._osd_text)
+            self._surface.overlay.flash_osd(f'{spd:g}x')
 
     def _on_speed_selected(self, idx: int) -> None:
         spd = float(self._speed_combo.itemData(idx) or 1.0)
@@ -949,9 +1166,11 @@ class EmbeddedPlayerWidget(QFrame):
             return True
         if key == Qt.Key_Left and self._backend is not None and self._loaded:
             self._backend.seek_relative(-5.0)
+            self._surface.overlay.flash_osd('-5s', 700)
             return True
         if key == Qt.Key_Right and self._backend is not None and self._loaded:
             self._backend.seek_relative(5.0)
+            self._surface.overlay.flash_osd('+5s', 700)
             return True
         if key == Qt.Key_Up:
             self._vol_slider.setValue(min(100, self._vol_slider.value() + 5))
@@ -970,7 +1189,6 @@ class EmbeddedPlayerWidget(QFrame):
     # ------------------------------------------------------------ 定时轮询同步
 
     def _poll(self) -> None:
-        import time
         if self._backend is None or not self._loaded:
             return
         st: PlayerState = self._backend.poll_state()
@@ -987,7 +1205,10 @@ class EmbeddedPlayerWidget(QFrame):
                 self._seek_slider.blockSignals(False)
             self._time_label.setText(f'{format_time(self._position)} / {format_time(self._duration)}')
 
-        self._play_btn.setText('▶ 播放' if (st.paused or st.eof_reached) else '⏸ 暂停')
+        paused_or_eof = st.paused or st.eof_reached
+        self._play_btn.setText('▶ 播放' if paused_or_eof else '⏸ 暂停')
+        self._surface.overlay.set_visual_state(show_poster=False, show_play_icon=paused_or_eof)
+
         if time.monotonic() < self._osd_until and self._osd_text:
             self._status_label.setText(self._osd_text)
         elif st.eof_reached:
