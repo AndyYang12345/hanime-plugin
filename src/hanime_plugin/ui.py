@@ -1,18 +1,21 @@
-"""Hanime 插件界面（PySide6）：首页、搜索、详情与站点验证引导。
+"""Hanime 插件界面（PySide6）：首页、搜索、详情（含内置播放器）、观看列表、历史记录与框选批量操作。
 
 严格遵循宿主主题令牌（context.ui.theme），全部网络与图片请求放后台线程，
 结果通过 context.ui.run_on_ui 回到界面线程，并用代次（generation）丢弃切屏后的过期结果。
 """
 from __future__ import annotations
 
+import datetime
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt
+from PySide6.QtCore import QPoint, QSize, Qt
 from PySide6.QtGui import QFont, QPixmap
 from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -20,7 +23,6 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
-    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -28,6 +30,14 @@ from PySide6.QtWidgets import (
 
 from . import parse
 from .client import HanimeClient, HanimeClientError, VerificationRequiredError
+from .library import HistoryEntry, WatchItem, WatchLibrary, format_time
+from .player import EmbeddedPlayerWidget
+from .selection import (
+    FlowLayout,
+    RubberBandSelector,
+    SelectableVideoCard,
+    build_card_context_menu,
+)
 
 PREFS_FILE = 'prefs.json'
 
@@ -42,150 +52,61 @@ def _widget_alive(widget: QWidget | None) -> bool:
         return True
 
 
-class FlowLayout(QLayout):
-    """自动换行的流式布局，用于分类标签与自适应视频卡片网格。"""
-
-    def __init__(self, parent: QWidget | None = None, h_spacing: int = 8, v_spacing: int = 8):
-        super().__init__(parent)
-        self._items: list[Any] = []
-        self._h = h_spacing
-        self._v = v_spacing
-        self.setContentsMargins(0, 0, 0, 0)
-
-    def addItem(self, item: Any) -> None:
-        self._items.append(item)
-
-    def count(self) -> int:
-        return len(self._items)
-
-    def itemAt(self, index: int) -> Any:
-        if 0 <= index < len(self._items):
-            return self._items[index]
-        return None
-
-    def takeAt(self, index: int) -> Any:
-        if 0 <= index < len(self._items):
-            return self._items.pop(index)
-        return None
-
-    def expandingDirections(self) -> Qt.Orientation:
-        return Qt.Orientation(0)
-
-    def hasHeightForWidth(self) -> bool:
-        return True
-
-    def heightForWidth(self, width: int) -> int:
-        return self._do_layout(QRect(0, 0, width, 0), dry_run=True)
-
-    def setGeometry(self, rect: QRect) -> None:
-        super().setGeometry(rect)
-        self._do_layout(rect, dry_run=False)
-
-    def sizeHint(self) -> QSize:
-        return self.minimumSize()
-
-    def minimumSize(self) -> QSize:
-        size = QSize()
-        for item in self._items:
-            size = size.expandedTo(item.minimumSize())
-        m = self.contentsMargins()
-        size += QSize(m.left() + m.right(), m.top() + m.bottom())
-        return size
-
-    def _do_layout(self, rect: QRect, *, dry_run: bool) -> int:
-        m = self.contentsMargins()
-        eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
-        x = eff.x()
-        y = eff.y()
-        line_h = 0
-        for item in self._items:
-            sz = item.sizeHint()
-            next_x = x + sz.width() + self._h
-            if next_x - self._h > eff.right() and line_h > 0:
-                x = eff.x()
-                y += line_h + self._v
-                next_x = x + sz.width() + self._h
-                line_h = 0
-            if not dry_run:
-                item.setGeometry(QRect(QPoint(x, y), sz))
-            x = next_x
-            line_h = max(line_h, sz.height())
-        return y + line_h - rect.y() + m.bottom()
-
-
-class _ClickableCard(QFrame):
-    """可点击的视频卡片。"""
-
-    def __init__(self, video: parse.HanimeVideo, on_click: Callable[[parse.HanimeVideo], None],
-                 parent: QWidget | None = None):
-        super().__init__(parent)
-        self.video = video
-        self._on_click = on_click
-        self.setObjectName('hanimeCard')
-        self.setCursor(Qt.PointingHandCursor)
-        self.setFixedWidth(216)
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(8, 8, 8, 10)
-        lay.setSpacing(6)
-
-        self.thumb = QLabel('封面加载中…')
-        self.thumb.setObjectName('hanimeThumb')
-        self.thumb.setAlignment(Qt.AlignCenter)
-        self.thumb.setFixedSize(200, 114)
-        lay.addWidget(self.thumb)
-
-        title = QLabel(video.title or '未命名视频')
-        title.setObjectName('hanimeCardTitle')
-        title.setWordWrap(True)
-        title.setMaximumHeight(42)
-        title.setToolTip(video.title)
-        lay.addWidget(title)
-
-        meta_parts = [p for p in (video.duration, video.author, video.views) if p]
-        if meta_parts:
-            meta = QLabel(' · '.join(meta_parts))
-            meta.setObjectName('hanimeMeta')
-            meta.setWordWrap(False)
-            meta.setToolTip(' · '.join(meta_parts))
-            lay.addWidget(meta)
-
-    def mouseReleaseEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
-            self._on_click(self.video)
-            return
-        super().mouseReleaseEvent(event)
+def _format_watched_time(ts: float) -> str:
+    if not ts or ts <= 0:
+        return ''
+    dt = datetime.datetime.fromtimestamp(ts)
+    today = datetime.date.today()
+    if dt.date() == today:
+        return f'今天 {dt.strftime("%H:%M")}'
+    if dt.year == today.year:
+        return dt.strftime('%m-%d %H:%M')
+    return dt.strftime('%Y-%m-%d %H:%M')
 
 
 @dataclass(frozen=True)
 class _Route:
-    kind: str       # 'home' | 'search' | 'detail'
+    kind: str       # 'home' | 'search' | 'detail' | 'watchlist' | 'history'
     target: str = ''
     title: str = ''
+    playlist_mode: bool = False
 
 
 class HanimePage(QWidget):
-    """Hanime 浏览主页面：内含首页、搜索、详情与验证状态视图。"""
+    """Hanime 浏览与播放主页面。"""
 
-    def __init__(self, context: Any, client: HanimeClient, parent: QWidget | None = None):
+    def __init__(
+        self,
+        context: Any,
+        client: HanimeClient,
+        parent: QWidget | None = None,
+        *,
+        player_backend_factory: Callable[[int], Any] | None = None,
+    ):
         super().__init__(parent)
         self.context = context
         self.client = client
+        self.library = WatchLibrary(context.storage)
         self.setObjectName('hanimeRoot')
 
         self._gen = 0
         self._history: list[_Route] = []
         self._current_route = _Route('home')
+        self._current_detail: parse.HanimeDetail | None = None
         self._img_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='hanime-img')
         self._closed = False
         self._theme_tokens: dict[str, Any] = {}
+        self._player_backend_factory = player_backend_factory
 
         prefs = self.context.storage.load_json(PREFS_FILE, {}) or {}
         self._adult_ok = bool(prefs.get('adult_confirmed', False))
+        self._prefer_quality = str(prefs.get('prefer_quality') or '')
+        self._auto_advance = bool(prefs.get('auto_advance', True))
 
         self._build_ui()
         self._apply_theme()
         self.context.ui.on_theme_changed(self._on_theme_changed)
+        self._refresh_watchlist_nav()
 
         if not self._adult_ok:
             self._stack.setCurrentWidget(self._adult_view)
@@ -194,13 +115,20 @@ class HanimePage(QWidget):
         else:
             self.open_home(push=True)
 
-    # ------------------------------------------------------------ 生命周期与主题
+    # ------------------------------------------------------------ 生命周期与偏好
 
     def closeEvent(self, event) -> None:
         self._closed = True
         self._gen += 1
+        self._save_current_progress()
+        self._player.shutdown()
         self._img_pool.shutdown(wait=False, cancel_futures=True)
         super().closeEvent(event)
+
+    def _save_prefs(self, **updates: Any) -> None:
+        prefs = self.context.storage.load_json(PREFS_FILE, {}) or {}
+        prefs.update(updates)
+        self.context.storage.save_json(PREFS_FILE, prefs)
 
     def _on_theme_changed(self) -> None:
         if not self._closed and _widget_alive(self):
@@ -227,6 +155,7 @@ class HanimePage(QWidget):
         accent = self._tok('accent', '#c6613f')
         accent_hover = self._tok('accent_hover', '#b45636')
         on_accent = self._tok('on_accent', '#ffffff')
+        tint_accent = self._tok('tint_accent', '#21d97757')
         primary = self._tok('primary', '#131313')
         primary_hover = self._tok('primary_hover', '#2c2c2a')
         on_primary = self._tok('on_primary', '#f9f9f7')
@@ -235,19 +164,23 @@ class HanimePage(QWidget):
         err = self._tok('err', '#c0392f')
         tint_err = self._tok('tint_err', '#1cd03b3b')
 
+        self._selector.set_accent(accent)
+
         families = self._theme_tokens.get('font_families') or []
         if families:
-            font = QFont(families[0])
-            self.setFont(font)
+            self.setFont(QFont(families[0]))
 
         self.setStyleSheet(f"""
             QWidget#hanimeRoot {{
                 background: {bg};
                 color: {text};
             }}
-            QFrame#hanimeTopBar {{
+            QFrame#hanimeTopBar, QFrame#hanimeBatchBar {{
                 background: {surface};
                 border-bottom: 1px solid {border};
+            }}
+            QFrame#hanimeBatchBar {{
+                background: {subtle};
             }}
             QScrollArea#hanimeScroll {{
                 background: {bg};
@@ -256,15 +189,15 @@ class HanimePage(QWidget):
             QWidget#hanimeContent {{
                 background: {bg};
             }}
-            QLineEdit#hanimeSearchInput {{
+            QLineEdit#hanimeSearchInput, QComboBox {{
                 background: {field};
                 color: {text};
                 border: 1px solid {border_strong};
                 border-radius: 8px;
-                padding: 6px 12px;
+                padding: 5px 10px;
                 min-height: 22px;
             }}
-            QLineEdit#hanimeSearchInput:focus {{
+            QLineEdit#hanimeSearchInput:focus, QComboBox:focus {{
                 border: 1px solid {accent};
             }}
             QPushButton#hanimeBtn {{
@@ -277,16 +210,35 @@ class HanimePage(QWidget):
             QPushButton#hanimeBtn:hover {{
                 background: {hover};
             }}
+            QPushButton#hanimeBtn:checked {{
+                background: {tint_accent};
+                border: 1px solid {accent};
+                color: {accent};
+                font-weight: 600;
+            }}
             QPushButton#hanimeBtn:disabled {{
                 color: {text3};
                 border-color: {border};
+            }}
+            QPushButton#hanimeMiniBtn {{
+                background: {chip};
+                color: {text2};
+                border: 1px solid {border};
+                border-radius: 6px;
+                padding: 3px 8px;
+                font-size: 12px;
+            }}
+            QPushButton#hanimeMiniBtn:hover {{
+                background: {hover};
+                color: {text};
+                border-color: {border_strong};
             }}
             QPushButton#hanimePrimaryBtn {{
                 background: {accent};
                 color: {on_accent};
                 border: none;
                 border-radius: 8px;
-                padding: 7px 16px;
+                padding: 7px 14px;
                 font-weight: 600;
             }}
             QPushButton#hanimePrimaryBtn:hover {{
@@ -303,6 +255,13 @@ class HanimePage(QWidget):
             QPushButton#hanimeDarkBtn:hover {{
                 background: {primary_hover};
             }}
+            QPushButton#hanimeDangerBtn {{
+                background: {tint_err};
+                color: {err};
+                border: 1px solid {err};
+                border-radius: 8px;
+                padding: 6px 12px;
+            }}
             QPushButton#hanimeChip {{
                 background: {chip};
                 color: {text2};
@@ -315,13 +274,43 @@ class HanimePage(QWidget):
                 color: {text};
                 border-color: {border_strong};
             }}
-            QFrame#hanimeCard, QFrame#hanimePanel {{
+            QFrame#hanimeCard, QFrame#hanimePanel, QFrame#hanimePlayerBox {{
                 background: {surface};
                 border: 1px solid {border};
                 border-radius: 12px;
             }}
             QFrame#hanimeCard:hover {{
                 border: 1px solid {accent};
+            }}
+            QFrame#hanimeCard[selected="true"] {{
+                background: {tint_accent};
+                border: 2px solid {accent};
+            }}
+            QFrame#hanimePlayerControls, QFrame#hanimeSubBar {{
+                background: {surface};
+                border-top: 1px solid {border};
+            }}
+            QPushButton#hanimeCheckBadge {{
+                background: rgba(20, 20, 20, 150);
+                color: rgba(255, 255, 255, 110);
+                border: 1.5px solid rgba(255, 255, 255, 190);
+                border-radius: 12px;
+                font-size: 13px;
+                font-weight: 700;
+                padding: 0;
+            }}
+            QPushButton#hanimeCheckBadge[checked_state="true"] {{
+                background: {accent};
+                color: {on_accent};
+                border: 1.5px solid {on_accent};
+            }}
+            QLabel#hanimeCardBadge {{
+                background: rgba(18, 18, 18, 195);
+                color: #ffffff;
+                border-radius: 6px;
+                padding: 2px 6px;
+                font-size: 11px;
+                font-weight: 600;
             }}
             QLabel#hanimeThumb {{
                 background: {subtle};
@@ -381,8 +370,8 @@ class HanimePage(QWidget):
         top = QFrame()
         top.setObjectName('hanimeTopBar')
         tl = QHBoxLayout(top)
-        tl.setContentsMargins(20, 12, 20, 12)
-        tl.setSpacing(8)
+        tl.setContentsMargins(18, 10, 18, 10)
+        tl.setSpacing(6)
 
         self.back_btn = QPushButton('← 返回')
         self.back_btn.setObjectName('hanimeBtn')
@@ -394,6 +383,16 @@ class HanimePage(QWidget):
         self.home_btn.setObjectName('hanimeBtn')
         self.home_btn.clicked.connect(lambda: self.open_home(push=True))
         tl.addWidget(self.home_btn)
+
+        self.watchlist_btn = QPushButton('观看列表')
+        self.watchlist_btn.setObjectName('hanimeBtn')
+        self.watchlist_btn.clicked.connect(lambda: self.open_watchlist(push=True))
+        tl.addWidget(self.watchlist_btn)
+
+        self.history_btn = QPushButton('历史记录')
+        self.history_btn.setObjectName('hanimeBtn')
+        self.history_btn.clicked.connect(lambda: self.open_history(push=True))
+        tl.addWidget(self.history_btn)
 
         self.search_input = QLineEdit()
         self.search_input.setObjectName('hanimeSearchInput')
@@ -421,6 +420,65 @@ class HanimePage(QWidget):
 
         root.addWidget(top)
 
+        # 批量操作条（框选或进入批量选择时显示）
+        self._batch_bar = QFrame()
+        self._batch_bar.setObjectName('hanimeBatchBar')
+        bl = QHBoxLayout(self._batch_bar)
+        bl.setContentsMargins(18, 8, 18, 8)
+        bl.setSpacing(8)
+
+        self._batch_label = QLabel('已选 0 个视频')
+        self._batch_label.setObjectName('hanimeCardTitle')
+        bl.addWidget(self._batch_label)
+
+        self._batch_quality = QComboBox()
+        self._batch_quality.addItem('最高清晰度', None)
+        self._batch_quality.addItem('1080p', 1080)
+        self._batch_quality.addItem('720p', 720)
+        self._batch_quality.addItem('480p', 480)
+        bl.addWidget(self._batch_quality)
+
+        self.batch_download_btn = QPushButton('批量下载')
+        self.batch_download_btn.setObjectName('hanimePrimaryBtn')
+        self.batch_download_btn.clicked.connect(lambda: self._batch_submit_tasks(auto_download=True))
+        bl.addWidget(self.batch_download_btn)
+
+        self.batch_parse_btn = QPushButton('批量加入解析')
+        self.batch_parse_btn.setObjectName('hanimeBtn')
+        self.batch_parse_btn.clicked.connect(lambda: self._batch_submit_tasks(auto_download=False))
+        bl.addWidget(self.batch_parse_btn)
+
+        self.batch_watchlist_btn = QPushButton('批量加入观看列表')
+        self.batch_watchlist_btn.setObjectName('hanimeDarkBtn')
+        self.batch_watchlist_btn.clicked.connect(self._batch_add_to_watchlist)
+        bl.addWidget(self.batch_watchlist_btn)
+
+        self.batch_remove_btn = QPushButton('批量移出')
+        self.batch_remove_btn.setObjectName('hanimeDangerBtn')
+        self.batch_remove_btn.clicked.connect(self._batch_remove_selected)
+        self.batch_remove_btn.hide()
+        bl.addWidget(self.batch_remove_btn)
+
+        bl.addStretch(1)
+
+        select_all_btn = QPushButton('全选')
+        select_all_btn.setObjectName('hanimeBtn')
+        select_all_btn.clicked.connect(lambda: self._selector.select_all())
+        bl.addWidget(select_all_btn)
+
+        invert_btn = QPushButton('反选')
+        invert_btn.setObjectName('hanimeBtn')
+        invert_btn.clicked.connect(lambda: self._selector.invert_selection())
+        bl.addWidget(invert_btn)
+
+        clear_sel_btn = QPushButton('取消选择')
+        clear_sel_btn.setObjectName('hanimeBtn')
+        clear_sel_btn.clicked.connect(self._exit_batch_selection)
+        bl.addWidget(clear_sel_btn)
+
+        self._batch_bar.hide()
+        root.addWidget(self._batch_bar)
+
         # 主内容栈
         self._stack = QStackedWidget()
         root.addWidget(self._stack, 1)
@@ -439,6 +497,20 @@ class HanimePage(QWidget):
         self._scroll_layout.setContentsMargins(24, 20, 24, 28)
         self._scroll_layout.setSpacing(18)
         self._scroll.setWidget(self._scroll_content)
+
+        # 框选管理器
+        self._selector = RubberBandSelector(self._scroll, self._scroll_content)
+        self._selector.selection_changed.connect(self._on_selection_changed)
+
+        # 复用的内置播放器实例（不在详情页时隐藏托管在 self 下，不随 _clear_scroll 销毁）
+        self._player = EmbeddedPlayerWidget(self, backend_factory=self._player_backend_factory)
+        self._player.hide()
+        self._player.progress_updated.connect(self._on_player_progress)
+        self._player.playback_finished.connect(self._on_player_finished)
+        self._player.quality_changed.connect(self._on_player_quality_changed)
+        self._player.external_requested.connect(self._open_external_url)
+        self._player.prev_requested.connect(self._play_prev_in_watchlist)
+        self._player.next_requested.connect(self._play_next_in_watchlist)
 
         for w in (self._adult_view, self._loading_view, self._verify_view, self._error_view, self._scroll):
             self._stack.addWidget(w)
@@ -461,8 +533,8 @@ class HanimePage(QWidget):
         cl.addWidget(title)
 
         desc = QLabel(
-            'Hanime 插件用于浏览和下载 hanime1.me 的成人向视频内容，仅限年满 18 周岁（或当地法定成年年龄）'
-            '的用户使用。你可以随时在「设置 → 插件」中关闭或卸载本插件。'
+            'Hanime 插件用于浏览、内置播放和下载 hanime1.me 的成人向视频内容，仅限年满 18 周岁'
+            '（或当地法定成年年龄）的用户使用。你可以随时在「设置 → 插件」中关闭或卸载本插件。'
         )
         desc.setObjectName('hanimeSub')
         desc.setWordWrap(True)
@@ -574,15 +646,104 @@ class HanimePage(QWidget):
         self.status_badge.style().unpolish(self.status_badge)
         self.status_badge.style().polish(self.status_badge)
 
+    def _refresh_watchlist_nav(self) -> None:
+        n = self.library.watchlist_count()
+        self.watchlist_btn.setText(f'观看列表 ({n})' if n else '观看列表')
+
     def _confirm_adult(self) -> None:
         self._adult_ok = True
-        prefs = self.context.storage.load_json(PREFS_FILE, {}) or {}
-        prefs['adult_confirmed'] = True
-        self.context.storage.save_json(PREFS_FILE, prefs)
+        self._save_prefs(adult_confirmed=True)
         if not self.client.has_session:
             self._show_verify_view('首次使用需要先完成 Hanime1 站点验证。')
         else:
             self.open_home(push=True)
+
+    # ------------------------------------------------------------ 批量选择与操作
+
+    def _on_selection_changed(self) -> None:
+        count = self._selector.selected_count()
+        show = count > 0 or self._selector.selection_mode()
+        self._batch_bar.setVisible(show and self._current_route.kind in ('home', 'search', 'watchlist', 'history'))
+        if count > 0:
+            self._batch_label.setText(f'已选中 {count} 个视频')
+        else:
+            self._batch_label.setText('批量选择模式（可鼠标左键拖拽框选或点击卡片）')
+
+        has_sel = count > 0
+        self.batch_download_btn.setEnabled(has_sel)
+        self.batch_parse_btn.setEnabled(has_sel)
+        self.batch_watchlist_btn.setEnabled(has_sel)
+        self.batch_remove_btn.setEnabled(has_sel)
+
+        is_wl = self._current_route.kind == 'watchlist'
+        is_hist = self._current_route.kind == 'history'
+        self.batch_watchlist_btn.setVisible(not is_wl)
+        self.batch_remove_btn.setVisible(is_wl or is_hist)
+        if is_wl:
+            self.batch_remove_btn.setText('批量移出列表')
+        elif is_hist:
+            self.batch_remove_btn.setText('批量删除记录')
+
+    def _toggle_selection_mode(self, checked: bool) -> None:
+        self._selector.set_selection_mode(checked)
+        if not checked:
+            self._selector.clear_selection()
+        self._on_selection_changed()
+
+    def _exit_batch_selection(self) -> None:
+        self._selector.set_selection_mode(False)
+        self._selector.clear_selection()
+        self._on_selection_changed()
+
+    def _submit_urls(self, urls: list[str], *, prefer_height: int | None, auto_download: bool) -> int:
+        if hasattr(self.context.tasks, 'add_urls'):
+            return int(self.context.tasks.add_urls(urls, prefer_height=prefer_height, auto_download=auto_download) or 0)
+        for u in urls:
+            self.context.tasks.add_url(u, prefer_height=prefer_height, auto_download=auto_download)
+        return len(urls)
+
+    def _batch_submit_tasks(self, *, auto_download: bool) -> None:
+        videos = self._selector.selected_videos()
+        if not videos:
+            return
+        height = self._batch_quality.currentData()
+        urls = [v.url for v in videos if v.url]
+        added = self._submit_urls(urls, prefer_height=height, auto_download=auto_download)
+        self._exit_batch_selection()
+        action = '加入下载队列' if auto_download else '加入解析列表'
+        if added > 0:
+            self.context.ui.notify(f'已将 {added} 个视频{action}', 'ok')
+
+    def _batch_add_to_watchlist(self) -> None:
+        videos = self._selector.selected_videos()
+        if not videos:
+            return
+        added, skipped = self.library.add_to_watchlist(videos)
+        self._refresh_watchlist_nav()
+        self._exit_batch_selection()
+        if added and skipped:
+            self.context.ui.notify(f'已添加 {added} 个视频到观看列表（跳过 {skipped} 个已存在）', 'ok')
+        elif added:
+            self.context.ui.notify(f'已添加 {added} 个视频到观看列表', 'ok')
+        else:
+            self.context.ui.notify('选中的视频都已在观看列表中', 'info')
+
+    def _batch_remove_selected(self) -> None:
+        videos = self._selector.selected_videos()
+        if not videos:
+            return
+        urls = [v.url for v in videos if v.url]
+        if self._current_route.kind == 'watchlist':
+            removed = self.library.remove_many_from_watchlist(urls)
+            self._refresh_watchlist_nav()
+            self._exit_batch_selection()
+            self.context.ui.notify(f'已从观看列表移出 {removed} 个视频', 'info')
+            self.open_watchlist(push=False)
+        elif self._current_route.kind == 'history':
+            removed = self.library.remove_many_history(urls)
+            self._exit_batch_selection()
+            self.context.ui.notify(f'已删除 {removed} 条观看历史', 'info')
+            self.open_history(push=False)
 
     # ------------------------------------------------------------ 导航与异步调度
 
@@ -590,11 +751,19 @@ class HanimePage(QWidget):
         self._gen += 1
         return self._gen
 
+    def _detach_player(self) -> None:
+        """在清空滚动区前把复用的播放器挪回自身托管，防止被 deleteLater 销毁。"""
+        if self._player.parentWidget() is not self:
+            self._player.setParent(self)
+        self._player.hide()
+
     def _clear_scroll(self) -> None:
+        self._detach_player()
+        self._selector.reset_cards()
         while self._scroll_layout.count():
             item = self._scroll_layout.takeAt(0)
             w = item.widget()
-            if w is not None:
+            if w is not None and w is not self._player:
                 w.deleteLater()
             elif item.layout() is not None:
                 self._clear_layout(item.layout())
@@ -604,17 +773,21 @@ class HanimePage(QWidget):
         while layout.count():
             item = layout.takeAt(0)
             w = item.widget()
-            if w is not None:
+            if w is not None and w is not self._player:
                 w.deleteLater()
             elif item.layout() is not None:
                 self._clear_layout(item.layout())
 
     def _push_route(self, route: _Route, *, push: bool) -> None:
+        if self._current_route.kind == 'detail' and route.kind != 'detail':
+            self._save_current_progress()
+            self._player.stop(emit_progress=False)
+            self._current_detail = None
         self._current_route = route
         if push and (not self._history or self._history[-1] != route):
             self._history.append(route)
-            if len(self._history) > 30:
-                self._history = self._history[-30:]
+            if len(self._history) > 40:
+                self._history = self._history[-40:]
         self.back_btn.setEnabled(len(self._history) > 1)
 
     def go_back(self) -> None:
@@ -623,12 +796,12 @@ class HanimePage(QWidget):
         self._history.pop()
         prev = self._history[-1]
         self.back_btn.setEnabled(len(self._history) > 1)
-        self._load_route(prev, push=False, use_cache=True)
+        self._open_route(prev, push=False, use_cache=True)
 
     def reload_current(self) -> None:
         if not self._adult_ok:
             return
-        self._load_route(self._current_route, push=False, use_cache=False)
+        self._open_route(self._current_route, push=False, use_cache=False)
 
     def _on_search_submit(self) -> None:
         query = self.search_input.text().strip()
@@ -641,21 +814,53 @@ class HanimePage(QWidget):
     def open_home(self, *, push: bool = True, use_cache: bool = True) -> None:
         if not self._adult_ok:
             return
-        self._load_route(_Route('home', '', '首页'), push=push, use_cache=use_cache)
+        self._open_route(_Route('home', '', '首页'), push=push, use_cache=use_cache)
 
     def open_search(self, url: str, *, title: str = '搜索结果', push: bool = True, use_cache: bool = True) -> None:
         if not self._adult_ok:
             return
-        self._load_route(_Route('search', url, title), push=push, use_cache=use_cache)
+        self._open_route(_Route('search', url, title), push=push, use_cache=use_cache)
 
-    def open_detail(self, url: str, *, title: str = '', push: bool = True, use_cache: bool = True) -> None:
+    def open_detail(
+        self,
+        url: str,
+        *,
+        title: str = '',
+        push: bool = True,
+        use_cache: bool = True,
+        playlist_mode: bool = False,
+    ) -> None:
         if not self._adult_ok:
             return
-        self._load_route(_Route('detail', url, title), push=push, use_cache=use_cache)
+        self._open_route(
+            _Route('detail', url, title, playlist_mode=playlist_mode),
+            push=push,
+            use_cache=use_cache,
+        )
 
-    def _load_route(self, route: _Route, *, push: bool, use_cache: bool) -> None:
+    def open_watchlist(self, *, push: bool = True) -> None:
+        if not self._adult_ok:
+            return
+        self._open_route(_Route('watchlist', '', '观看列表'), push=push, use_cache=True)
+
+    def open_history(self, *, push: bool = True) -> None:
+        if not self._adult_ok:
+            return
+        self._open_route(_Route('history', '', '历史记录'), push=push, use_cache=True)
+
+    def _open_route(self, route: _Route, *, push: bool, use_cache: bool) -> None:
         self._push_route(route, push=push)
+        self._selector.set_selection_mode(False)
         gen = self._next_gen()
+
+        if route.kind == 'watchlist':
+            self._render_watchlist(gen)
+            return
+        if route.kind == 'history':
+            self._render_history(gen)
+            return
+
+        self._batch_bar.hide()
         self._loading_label.setText(f'正在加载 {route.title or "页面"}…')
         self._stack.setCurrentWidget(self._loading_view)
 
@@ -684,7 +889,7 @@ class HanimePage(QWidget):
             elif route.kind == 'search':
                 self._ui_call(gen, lambda d=data, r=route: self._render_search(d, r, gen))
             elif route.kind == 'detail':
-                self._ui_call(gen, lambda d=data: self._render_detail(d, gen))
+                self._ui_call(gen, lambda d=data, r=route: self._render_detail(d, r, gen))
 
         threading.Thread(target=_work, daemon=True, name=f'hanime-load-{gen}').start()
 
@@ -696,11 +901,13 @@ class HanimePage(QWidget):
         self.context.ui.run_on_ui(_wrapped)
 
     def _show_verify_view(self, msg: str) -> None:
+        self._batch_bar.hide()
         self._refresh_status_badge()
         self._verify_msg.setText(msg)
         self._stack.setCurrentWidget(self._verify_view)
 
     def _show_error_view(self, msg: str) -> None:
+        self._batch_bar.hide()
         self._refresh_status_badge()
         self._error_msg.setText(msg)
         self._stack.setCurrentWidget(self._error_view)
@@ -726,7 +933,8 @@ class HanimePage(QWidget):
         self.context.ui.notify('站点验证完成，正在加载页面…', 'ok')
         if not self._adult_ok:
             self._adult_ok = True
-        self._load_route(self._current_route, push=False, use_cache=False)
+            self._save_prefs(adult_confirmed=True)
+        self._open_route(self._current_route, push=False, use_cache=False)
 
     # ------------------------------------------------------------ 异步图片加载
 
@@ -751,7 +959,6 @@ class HanimePage(QWidget):
                 pix = QPixmap()
                 if pix.loadFromData(data):
                     scaled = pix.scaled(size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-                    # 居中裁剪到目标尺寸
                     x = max(0, (scaled.width() - size.width()) // 2)
                     y = max(0, (scaled.height() - size.height()) // 2)
                     cropped = scaled.copy(x, y, min(size.width(), scaled.width()), min(size.height(), scaled.height()))
@@ -767,11 +974,95 @@ class HanimePage(QWidget):
         except RuntimeError:
             pass
 
-    # ------------------------------------------------------------ 视图渲染
+    # ------------------------------------------------------------ 卡片构建助手
+
+    def _make_card(
+        self,
+        video: parse.HanimeVideo,
+        gen: int,
+        *,
+        subtitle_extra: str = '',
+        badge_text: str = '',
+        on_open: Callable[[parse.HanimeVideo], None] | None = None,
+        extra_context_actions: list[tuple[str, Callable[[], None]]] | None = None,
+    ) -> SelectableVideoCard:
+        in_wl = self.library.in_watchlist(video.url)
+        open_cb = on_open or (lambda v: self.open_detail(v.url, title=v.title, push=True))
+
+        def _show_menu(card: SelectableVideoCard, global_pos: QPoint) -> None:
+            cur_in_wl = self.library.in_watchlist(card.video.url)
+            menu = build_card_context_menu(
+                self,
+                card,
+                in_watchlist=cur_in_wl,
+                on_open=lambda: open_cb(card.video),
+                on_toggle_select=lambda: self._selector.toggle_card(card),
+                on_toggle_watchlist=lambda: self._toggle_single_watchlist(card.video),
+                on_download=lambda: self._submit_urls([card.video.url], prefer_height=None, auto_download=True),
+                on_parse=lambda: self._submit_urls([card.video.url], prefer_height=None, auto_download=False),
+                extra_actions=extra_context_actions,
+            )
+            menu.exec(global_pos)
+
+        card = SelectableVideoCard(
+            video,
+            subtitle_extra=subtitle_extra,
+            badge_text=badge_text,
+            in_watchlist=in_wl,
+            on_open=open_cb,
+            on_toggle_select=lambda c: self._selector.toggle_card(c),
+            on_context_menu=_show_menu,
+        )
+        self._selector.register_card(card)
+        self._load_image_async(video.thumbnail, card.thumb, QSize(204, 116), gen)
+        return card
+
+    def _toggle_single_watchlist(self, video: Any, *, button: QPushButton | None = None) -> bool:
+        url = video.page_url if isinstance(video, parse.HanimeDetail) else video.url
+        if self.library.in_watchlist(url):
+            self.library.remove_from_watchlist(url)
+            self._refresh_watchlist_nav()
+            if button is not None and _widget_alive(button):
+                button.setText('+ 列表')
+            self.context.ui.notify('已移出观看列表', 'info')
+            return False
+        self.library.add_to_watchlist([video])
+        self._refresh_watchlist_nav()
+        if button is not None and _widget_alive(button):
+            button.setText('✓ 已在列表')
+        self.context.ui.notify('已加入观看列表', 'ok')
+        return True
+
+    def _build_grid_hint_bar(self, title_text: str, extra_buttons: list[QWidget] | None = None) -> QHBoxLayout:
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        title = QLabel(title_text)
+        title.setObjectName('hanimePageTitle')
+        hdr.addWidget(title)
+
+        tip = QLabel('按住鼠标左键拖拽可框选多个视频，批量下载或加入观看列表')
+        tip.setObjectName('hanimeMeta')
+        hdr.addWidget(tip)
+        hdr.addStretch(1)
+
+        sel_toggle = QPushButton('批量选择')
+        sel_toggle.setObjectName('hanimeBtn')
+        sel_toggle.setCheckable(True)
+        sel_toggle.setChecked(self._selector.selection_mode())
+        sel_toggle.toggled.connect(self._toggle_selection_mode)
+        hdr.addWidget(sel_toggle)
+
+        for b in (extra_buttons or ()):
+            hdr.addWidget(b)
+        return hdr
+
+    # ------------------------------------------------------------ 首页视图
 
     def _render_home(self, data: parse.HanimeHome, gen: int) -> None:
         self._refresh_status_badge()
         self._clear_scroll()
+
+        self._scroll_layout.addLayout(self._build_grid_hint_bar('首页'))
 
         # 1. 头版推荐 Banner
         if data.banner is not None:
@@ -823,20 +1114,26 @@ class HanimePage(QWidget):
             info.addStretch(1)
             if data.banner.url:
                 act = QHBoxLayout()
-                open_btn = QPushButton('查看详情与清晰度')
+                open_btn = QPushButton('播放与详情')
                 open_btn.setObjectName('hanimePrimaryBtn')
                 open_btn.setCursor(Qt.PointingHandCursor)
                 open_btn.clicked.connect(
                     lambda _=False, u=data.banner.url, t=data.banner.title: self.open_detail(u, title=t, push=True)
                 )
                 act.addWidget(open_btn)
+
+                wl_btn = QPushButton('✓ 已在列表' if self.library.in_watchlist(data.banner.url) else '+ 观看列表')
+                wl_btn.setObjectName('hanimeBtn')
+                wl_btn.setCursor(Qt.PointingHandCursor)
+                wl_btn.clicked.connect(lambda _=False, v=data.banner, b=wl_btn: self._toggle_single_watchlist(v, button=b))
+                act.addWidget(wl_btn)
                 act.addStretch(1)
                 info.addLayout(act)
 
             bl.addLayout(info, 1)
             self._scroll_layout.addWidget(banner)
 
-        # 2. 类型（Genre）快捷入口
+        # 2. 类型入口
         if data.genres:
             sec_title = QLabel('类型入口')
             sec_title.setObjectName('hanimeSectionTitle')
@@ -876,27 +1173,33 @@ class HanimePage(QWidget):
             grid_wrap = QWidget()
             grid = FlowLayout(grid_wrap, h_spacing=12, v_spacing=12)
             for v in cat.videos:
-                card = _ClickableCard(v, lambda vid: self.open_detail(vid.url, title=vid.title, push=True))
+                card = self._make_card(v, gen)
+                wl_btn = QPushButton('✓ 已在列表' if self.library.in_watchlist(v.url) else '+ 列表')
+                wl_btn.setObjectName('hanimeMiniBtn')
+                wl_btn.clicked.connect(lambda _=False, vid=v, b=wl_btn: self._toggle_single_watchlist(vid, button=b))
+                card.footer_layout.addWidget(wl_btn)
+                dl_btn = QPushButton('下载')
+                dl_btn.setObjectName('hanimeMiniBtn')
+                dl_btn.clicked.connect(
+                    lambda _=False, u=v.url: self._submit_urls([u], prefer_height=None, auto_download=True)
+                )
+                card.footer_layout.addWidget(dl_btn)
+                card.footer_layout.addStretch(1)
                 grid.addWidget(card)
-                self._load_image_async(v.thumbnail, card.thumb, QSize(200, 114), gen)
             self._scroll_layout.addWidget(grid_wrap)
 
         self._scroll_layout.addStretch(1)
         self._stack.setCurrentWidget(self._scroll)
 
+    # ------------------------------------------------------------ 搜索视图
+
     def _render_search(self, data: parse.HanimeSearchPage, route: _Route, gen: int) -> None:
         self._refresh_status_badge()
         self._clear_scroll()
 
-        hdr = QHBoxLayout()
-        title = QLabel(route.title or '搜索结果')
-        title.setObjectName('hanimePageTitle')
-        hdr.addWidget(title)
-        count = QLabel(f'第 {data.page} 页 · {len(data.videos)} 条结果')
-        count.setObjectName('hanimeMeta')
-        hdr.addWidget(count)
-        hdr.addStretch(1)
-        self._scroll_layout.addLayout(hdr)
+        count_lbl = QLabel(f'第 {data.page} 页 · {len(data.videos)} 条结果')
+        count_lbl.setObjectName('hanimeMeta')
+        self._scroll_layout.addLayout(self._build_grid_hint_bar(route.title or '搜索结果', [count_lbl]))
 
         if not data.videos:
             empty = QLabel('没有找到匹配的视频，可以换个关键词或标签试试。')
@@ -906,9 +1209,19 @@ class HanimePage(QWidget):
             grid_wrap = QWidget()
             grid = FlowLayout(grid_wrap, h_spacing=12, v_spacing=12)
             for v in data.videos:
-                card = _ClickableCard(v, lambda vid: self.open_detail(vid.url, title=vid.title, push=True))
+                card = self._make_card(v, gen)
+                wl_btn = QPushButton('✓ 已在列表' if self.library.in_watchlist(v.url) else '+ 列表')
+                wl_btn.setObjectName('hanimeMiniBtn')
+                wl_btn.clicked.connect(lambda _=False, vid=v, b=wl_btn: self._toggle_single_watchlist(vid, button=b))
+                card.footer_layout.addWidget(wl_btn)
+                dl_btn = QPushButton('下载')
+                dl_btn.setObjectName('hanimeMiniBtn')
+                dl_btn.clicked.connect(
+                    lambda _=False, u=v.url: self._submit_urls([u], prefer_height=None, auto_download=True)
+                )
+                card.footer_layout.addWidget(dl_btn)
+                card.footer_layout.addStretch(1)
                 grid.addWidget(card)
-                self._load_image_async(v.thumbnail, card.thumb, QSize(200, 114), gen)
             self._scroll_layout.addWidget(grid_wrap)
 
         if data.prev_url or data.next_url:
@@ -941,22 +1254,253 @@ class HanimePage(QWidget):
         self._scroll_layout.addStretch(1)
         self._stack.setCurrentWidget(self._scroll)
 
-    def _render_detail(self, detail: parse.HanimeDetail, gen: int) -> None:
+    # ------------------------------------------------------------ 观看列表视图
+
+    def _render_watchlist(self, gen: int) -> None:
+        self._refresh_watchlist_nav()
+        self._clear_scroll()
+        items = self.library.watchlist()
+
+        play_all_btn = QPushButton('▶ 顺序播放')
+        play_all_btn.setObjectName('hanimePrimaryBtn')
+        play_all_btn.setEnabled(bool(items))
+        play_all_btn.clicked.connect(self._play_watchlist_from_start)
+
+        clear_btn = QPushButton('清空列表')
+        clear_btn.setObjectName('hanimeDangerBtn')
+        clear_btn.setEnabled(bool(items))
+        clear_btn.clicked.connect(self._clear_watchlist)
+
+        self._scroll_layout.addLayout(
+            self._build_grid_hint_bar(f'观看列表（{len(items)}）', [play_all_btn, clear_btn])
+        )
+
+        if not items:
+            empty = QLabel('观看列表还是空的。可在首页、搜索结果或历史记录中拖拽框选视频，点击「批量加入观看列表」。')
+            empty.setObjectName('hanimeSub')
+            empty.setWordWrap(True)
+            self._scroll_layout.addWidget(empty)
+        else:
+            grid_wrap = QWidget()
+            grid = FlowLayout(grid_wrap, h_spacing=12, v_spacing=12)
+            total = len(items)
+            for idx, item in enumerate(items):
+                v = item.to_video()
+                card = self._make_card(
+                    v,
+                    gen,
+                    badge_text=f'#{idx + 1}',
+                    on_open=lambda vid: self.open_detail(vid.url, title=vid.title, push=True, playlist_mode=True),
+                )
+                play_b = QPushButton('播放')
+                play_b.setObjectName('hanimeMiniBtn')
+                play_b.clicked.connect(
+                    lambda _=False, it=item: self.open_detail(it.url, title=it.title, push=True, playlist_mode=True)
+                )
+                card.footer_layout.addWidget(play_b)
+
+                up_b = QPushButton('↑')
+                up_b.setObjectName('hanimeMiniBtn')
+                up_b.setEnabled(idx > 0)
+                up_b.setToolTip('上移')
+                up_b.clicked.connect(lambda _=False, u=item.url: self._move_watchlist(u, -1))
+                card.footer_layout.addWidget(up_b)
+
+                down_b = QPushButton('↓')
+                down_b.setObjectName('hanimeMiniBtn')
+                down_b.setEnabled(idx + 1 < total)
+                down_b.setToolTip('下移')
+                down_b.clicked.connect(lambda _=False, u=item.url: self._move_watchlist(u, 1))
+                card.footer_layout.addWidget(down_b)
+
+                rm_b = QPushButton('移出')
+                rm_b.setObjectName('hanimeMiniBtn')
+                rm_b.clicked.connect(lambda _=False, u=item.url: self._remove_watchlist_one(u))
+                card.footer_layout.addWidget(rm_b)
+                card.footer_layout.addStretch(1)
+                grid.addWidget(card)
+            self._scroll_layout.addWidget(grid_wrap)
+
+        self._scroll_layout.addStretch(1)
+        self._stack.setCurrentWidget(self._scroll)
+        self._on_selection_changed()
+
+    def _play_watchlist_from_start(self) -> None:
+        items = self.library.watchlist()
+        if not items:
+            return
+        first = items[0]
+        self.open_detail(first.url, title=first.title, push=True, playlist_mode=True)
+
+    def _move_watchlist(self, url: str, delta: int) -> None:
+        if self.library.move_watchlist_item(url, delta):
+            self.open_watchlist(push=False)
+
+    def _remove_watchlist_one(self, url: str) -> None:
+        self.library.remove_from_watchlist(url)
+        self._refresh_watchlist_nav()
+        self.open_watchlist(push=False)
+
+    def _clear_watchlist(self) -> None:
+        if not self.library.watchlist_count():
+            return
+        if self.context.ui.confirm('清空观看列表', '确定要清空全部观看列表吗？', ok='清空', danger=True):
+            self.library.clear_watchlist()
+            self._refresh_watchlist_nav()
+            self.open_watchlist(push=False)
+
+    # ------------------------------------------------------------ 历史记录视图
+
+    def _render_history(self, gen: int) -> None:
+        self._clear_scroll()
+        entries = self.library.history()
+
+        clear_btn = QPushButton('清空历史')
+        clear_btn.setObjectName('hanimeDangerBtn')
+        clear_btn.setEnabled(bool(entries))
+        clear_btn.clicked.connect(self._clear_history)
+
+        self._scroll_layout.addLayout(self._build_grid_hint_bar(f'观看历史（{len(entries)}）', [clear_btn]))
+
+        if not entries:
+            empty = QLabel('还没有观看记录。打开任意视频详情页观看后会自动记录播放位置。')
+            empty.setObjectName('hanimeSub')
+            self._scroll_layout.addWidget(empty)
+        else:
+            grid_wrap = QWidget()
+            grid = FlowLayout(grid_wrap, h_spacing=12, v_spacing=12)
+            for entry in entries:
+                v = entry.to_video()
+                prog = entry.progress_text()
+                when = _format_watched_time(entry.watched_at)
+                card = self._make_card(
+                    v,
+                    gen,
+                    subtitle_extra=when,
+                    badge_text=prog or (entry.quality or ''),
+                )
+                resume_b = QPushButton('继续播放' if prog and not entry.completed else '播放')
+                resume_b.setObjectName('hanimeMiniBtn')
+                resume_b.clicked.connect(
+                    lambda _=False, e=entry: self.open_detail(e.url, title=e.title, push=True)
+                )
+                card.footer_layout.addWidget(resume_b)
+
+                wl_b = QPushButton('✓ 已在列表' if self.library.in_watchlist(entry.url) else '+ 列表')
+                wl_b.setObjectName('hanimeMiniBtn')
+                wl_b.clicked.connect(lambda _=False, e=entry, b=wl_b: self._toggle_single_watchlist(e, button=b))
+                card.footer_layout.addWidget(wl_b)
+
+                del_b = QPushButton('删除')
+                del_b.setObjectName('hanimeMiniBtn')
+                del_b.clicked.connect(lambda _=False, u=entry.url: self._remove_history_one(u))
+                card.footer_layout.addWidget(del_b)
+                card.footer_layout.addStretch(1)
+                grid.addWidget(card)
+            self._scroll_layout.addWidget(grid_wrap)
+
+        self._scroll_layout.addStretch(1)
+        self._stack.setCurrentWidget(self._scroll)
+        self._on_selection_changed()
+
+    def _remove_history_one(self, url: str) -> None:
+        self.library.remove_history(url)
+        self.open_history(push=False)
+
+    def _clear_history(self) -> None:
+        if not self.library.history():
+            return
+        if self.context.ui.confirm('清空观看历史', '确定要清空全部观看历史与播放进度吗？', ok='清空', danger=True):
+            self.library.clear_history()
+            self.open_history(push=False)
+
+    # ------------------------------------------------------------ 详情与内置播放视图
+
+    def _render_detail(self, detail: parse.HanimeDetail, route: _Route, gen: int) -> None:
         self._refresh_status_badge()
         self._clear_scroll()
+        self._current_detail = detail
 
+        prev_item, next_item, wl_idx, wl_total = self.library.adjacent_in_watchlist(detail.page_url)
+        in_playlist_ctx = wl_idx >= 0
+
+        # 观看列表连播状态条
+        if in_playlist_ctx:
+            pl_bar = QFrame()
+            pl_bar.setObjectName('hanimePanel')
+            pll = QHBoxLayout(pl_bar)
+            pll.setContentsMargins(14, 8, 14, 8)
+            pll.setSpacing(10)
+
+            pl_lbl = QLabel(f'观看列表 · 第 {wl_idx + 1} / {wl_total} 个')
+            pl_lbl.setObjectName('hanimeCardTitle')
+            pll.addWidget(pl_lbl)
+
+            auto_chk = QCheckBox('播完自动播放下一个')
+            auto_chk.setChecked(self._auto_advance)
+            auto_chk.toggled.connect(self._on_auto_advance_toggled)
+            pll.addWidget(auto_chk)
+            pll.addStretch(1)
+
+            prev_b = QPushButton('⏮ 上一个')
+            prev_b.setObjectName('hanimeBtn')
+            prev_b.setEnabled(prev_item is not None)
+            prev_b.clicked.connect(self._play_prev_in_watchlist)
+            pll.addWidget(prev_b)
+
+            next_b = QPushButton('下一个 ⏭')
+            next_b.setObjectName('hanimeBtn')
+            next_b.setEnabled(next_item is not None)
+            next_b.clicked.connect(self._play_next_in_watchlist)
+            pll.addWidget(next_b)
+
+            self._scroll_layout.addWidget(pl_bar)
+
+        # 内置播放器挂载到详情页顶部
+        self._player.set_playlist_nav(
+            visible=in_playlist_ctx,
+            has_prev=prev_item is not None,
+            has_next=next_item is not None,
+        )
+        self._scroll_layout.addWidget(self._player)
+        self._player.show()
+
+        # 读取历史进度（未看完且 ≥5 秒则断点续播）
+        prev_hist = self.library.get_history(detail.page_url)
+        start_sec = 0.0
+        if prev_hist is not None and not prev_hist.completed and prev_hist.position >= 5.0:
+            start_sec = prev_hist.position
+
+        prefer_q = (prev_hist.quality if prev_hist and prev_hist.quality else '') or self._prefer_quality
+        chosen = self._player.load_video(
+            detail.sources,
+            page_url=detail.page_url,
+            user_agent=self.client.user_agent,
+            proxy=self.client.proxy,
+            prefer_quality=prefer_q,
+            start_sec=start_sec,
+            autoplay=True,
+        )
+        self.library.record_history(
+            detail,
+            position=start_sec,
+            total_duration=prev_hist.total_duration if prev_hist else 0.0,
+            quality=chosen.label if chosen else '',
+        )
+
+        # 视频信息与操作面板
         hero = QFrame()
         hero.setObjectName('hanimePanel')
         hl = QHBoxLayout(hero)
-        hl.setContentsMargins(18, 18, 18, 18)
-        hl.setSpacing(20)
+        hl.setContentsMargins(18, 16, 18, 16)
+        hl.setSpacing(18)
 
         poster = QLabel('海报加载中…')
         poster.setObjectName('hanimeThumb')
         poster.setAlignment(Qt.AlignCenter)
-        poster.setFixedSize(320, 184)
+        poster.setFixedSize(220, 126)
         hl.addWidget(poster, 0, Qt.AlignTop)
-        self._load_image_async(detail.poster, poster, QSize(320, 184), gen)
+        self._load_image_async(detail.poster, poster, QSize(220, 126), gen)
 
         right = QVBoxLayout()
         right.setSpacing(10)
@@ -975,8 +1519,24 @@ class HanimePage(QWidget):
         meta.setObjectName('hanimeMeta')
         right.addWidget(meta)
 
+        quick_row = QHBoxLayout()
+        quick_row.setSpacing(8)
+        wl_toggle = QPushButton('✓ 已在观看列表' if self.library.in_watchlist(detail.page_url) else '+ 加入观看列表')
+        wl_toggle.setObjectName('hanimeBtn')
+        wl_toggle.setCursor(Qt.PointingHandCursor)
+        wl_toggle.clicked.connect(lambda _=False, d=detail, b=wl_toggle: self._toggle_detail_watchlist(d, b))
+        quick_row.addWidget(wl_toggle)
+
+        open_orig = QPushButton('在浏览器打开原页面')
+        open_orig.setObjectName('hanimeBtn')
+        open_orig.setCursor(Qt.PointingHandCursor)
+        open_orig.clicked.connect(lambda _=False, u=detail.page_url: self.context.ui.open_external(u))
+        quick_row.addWidget(open_orig)
+        quick_row.addStretch(1)
+        right.addLayout(quick_row)
+
         # 清晰度操作列表
-        src_title = QLabel('清晰度与操作')
+        src_title = QLabel('清晰度与下载')
         src_title.setObjectName('hanimeSectionTitle')
         right.addWidget(src_title)
 
@@ -988,6 +1548,12 @@ class HanimePage(QWidget):
             q_lbl.setObjectName('hanimeCardTitle')
             q_lbl.setMinimumWidth(64)
             row.addWidget(q_lbl)
+
+            play_btn = QPushButton('内置播放')
+            play_btn.setObjectName('hanimeDarkBtn')
+            play_btn.setCursor(Qt.PointingHandCursor)
+            play_btn.clicked.connect(lambda _=False, s=src: self._player.select_source(s, keep_position=True))
+            row.addWidget(play_btn)
 
             dl_btn = QPushButton(f'下载 {src.label}')
             dl_btn.setObjectName('hanimePrimaryBtn')
@@ -1006,22 +1572,13 @@ class HanimePage(QWidget):
             row.addWidget(parse_btn)
 
             watch_btn = QPushButton('外部观看')
-            watch_btn.setObjectName('hanimeDarkBtn')
+            watch_btn.setObjectName('hanimeBtn')
             watch_btn.setCursor(Qt.PointingHandCursor)
             watch_btn.clicked.connect(lambda _=False, s=src: self._watch_external(s))
             row.addWidget(watch_btn)
 
             row.addStretch(1)
             right.addLayout(row)
-
-        page_row = QHBoxLayout()
-        open_orig = QPushButton('在浏览器打开原页面')
-        open_orig.setObjectName('hanimeBtn')
-        open_orig.setCursor(Qt.PointingHandCursor)
-        open_orig.clicked.connect(lambda _=False, u=detail.page_url: self.context.ui.open_external(u))
-        page_row.addWidget(open_orig)
-        page_row.addStretch(1)
-        right.addLayout(page_row)
 
         hl.addLayout(right, 1)
         self._scroll_layout.addWidget(hero)
@@ -1047,7 +1604,68 @@ class HanimePage(QWidget):
         self._scroll_layout.addStretch(1)
         self._stack.setCurrentWidget(self._scroll)
 
-    # ------------------------------------------------------------ 观看 / 下载动作
+    def _toggle_detail_watchlist(self, detail: parse.HanimeDetail, btn: QPushButton) -> None:
+        added = self._toggle_single_watchlist(detail)
+        if _widget_alive(btn):
+            btn.setText('✓ 已在观看列表' if added else '+ 加入观看列表')
+
+    # ------------------------------------------------------------ 播放器回调与连播
+
+    def _on_auto_advance_toggled(self, checked: bool) -> None:
+        self._auto_advance = bool(checked)
+        self._save_prefs(auto_advance=self._auto_advance)
+
+    def _on_player_quality_changed(self, source: Any) -> None:
+        if source is None:
+            return
+        self._prefer_quality = source.label
+        self._save_prefs(prefer_quality=source.label)
+        if self._current_detail is not None:
+            pos, dur = self._player.current_position()
+            self.library.update_progress(self._current_detail.page_url, pos, dur, quality=source.label)
+
+    def _on_player_progress(self, position: float, duration: float, quality: str) -> None:
+        if self._current_detail is None:
+            return
+        self.library.update_progress(self._current_detail.page_url, position, duration, quality=quality)
+
+    def _save_current_progress(self) -> None:
+        if self._current_detail is None:
+            return
+        pos, dur = self._player.current_position()
+        if pos > 0.0:
+            src = self._player.current_source()
+            self.library.update_progress(
+                self._current_detail.page_url, pos, dur, quality=src.label if src else ''
+            )
+
+    def _on_player_finished(self) -> None:
+        if self._current_detail is None or not self._auto_advance:
+            return
+        _, next_item, wl_idx, _ = self.library.adjacent_in_watchlist(self._current_detail.page_url)
+        if wl_idx >= 0 and next_item is not None:
+            self.context.ui.notify(f'即将播放下一项：{next_item.title}', 'info')
+            self.open_detail(next_item.url, title=next_item.title, push=True, playlist_mode=True)
+
+    def _play_prev_in_watchlist(self) -> None:
+        if self._current_detail is None:
+            return
+        prev_item, _, _, _ = self.library.adjacent_in_watchlist(self._current_detail.page_url)
+        if prev_item is not None:
+            self.open_detail(prev_item.url, title=prev_item.title, push=True, playlist_mode=True)
+
+    def _play_next_in_watchlist(self) -> None:
+        if self._current_detail is None:
+            return
+        _, next_item, _, _ = self.library.adjacent_in_watchlist(self._current_detail.page_url)
+        if next_item is not None:
+            self.open_detail(next_item.url, title=next_item.title, push=True, playlist_mode=True)
+
+    # ------------------------------------------------------------ 外部打开 / 下载
+
+    def _open_external_url(self, url: str) -> None:
+        self.context.ui.open_external(url)
+        self.context.ui.notify('已用系统默认程序打开视频流', 'info')
 
     def _watch_external(self, source: parse.HanimeSource) -> None:
         self.context.ui.open_external(source.url)

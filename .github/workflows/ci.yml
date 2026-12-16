@@ -49,12 +49,13 @@ jobs:
         run: |
           python -m compileall -q src tests build.py
           python tests/test_core.py
+          python tests/test_library.py
           python tests/test_ui.py
           python tests/test_host_integration.py
           python build.py
 
       - uses: actions/upload-artifact@v4
         with:
-          name: hanime-plugin-0.1.0
+          name: hanime-plugin-zip
           path: hanime-plugin/dist/hanime-*.zip
           if-no-files-found: error

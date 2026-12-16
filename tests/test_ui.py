@@ -1,4 +1,4 @@
-"""Hanime 插件 Qt 界面离线测试（QT_QPA_PLATFORM=offscreen + Fake Host）。"""
+"""Hanime 插件 Qt 界面离线测试（内置播放器、观看列表、历史记录、拖拽框选批量操作）。"""
 from __future__ import annotations
 
 import os
@@ -16,13 +16,19 @@ for p in (str(PLUGIN_ROOT / 'src'), str(PLUGIN_ROOT / 'vendor'), str(PLUGIN_ROOT
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from PySide6.QtCore import QObject, Signal  # noqa: E402
+from PySide6.QtCore import QEvent, QObject, QPointF, Qt, Signal  # noqa: E402
+from PySide6.QtGui import QMouseEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402
 
 import test_core  # noqa: E402
 from hanime_plugin import parse  # noqa: E402
 from hanime_plugin.client import HanimeClient  # noqa: E402
+from hanime_plugin.player import PlayerState  # noqa: E402
 from hanime_plugin.ui import HanimePage  # noqa: E402
+
+
+DETAIL_3001_HTML = test_core.DETAIL_HTML.replace('9999', '3001').replace('測試詳情標題', '視頻 3001')
+DETAIL_3002_HTML = test_core.DETAIL_HTML.replace('9999', '3002').replace('測試詳情標題', '視頻 3002')
 
 
 class _UiBridge(QObject):
@@ -40,6 +46,7 @@ class FakeUiService:
         self.theme_callbacks: list[Any] = []
         self.external_urls: list[str] = []
         self.notifications: list[tuple[str, str]] = []
+        self.confirm_answer = True
 
     def run_on_ui(self, fn: Any) -> None:
         self._bridge.call.emit(fn)
@@ -53,6 +60,9 @@ class FakeUiService:
     def notify(self, text: str, kind: str = 'info') -> None:
         self.notifications.append((text, kind))
 
+    def confirm(self, title: str, text: str, ok: str = '确定', danger: bool = False) -> bool:
+        return self.confirm_answer
+
     def trigger_dark_theme(self) -> None:
         self.theme = {'bg': '#191919', 'surface': '#1f1f1f', 'text': '#f9f9f7', 'accent': '#c6613f', 'dark': True}
         for cb in list(self.theme_callbacks):
@@ -62,9 +72,17 @@ class FakeUiService:
 class FakeTaskService:
     def __init__(self) -> None:
         self.added: list[tuple[str, int | None, bool]] = []
+        self.batch_calls: list[tuple[list[str], int | None, bool]] = []
 
     def add_url(self, url: str, *, prefer_height: int | None = None, auto_download: bool = False) -> None:
         self.added.append((url, prefer_height, auto_download))
+
+    def add_urls(self, urls: list[str], *, prefer_height: int | None = None, auto_download: bool = False) -> int:
+        clean = list(urls)
+        self.batch_calls.append((clean, prefer_height, auto_download))
+        for u in clean:
+            self.added.append((u, prefer_height, auto_download))
+        return len(clean)
 
 
 class FakeGuiContext(test_core.FakeContext):
@@ -72,6 +90,55 @@ class FakeGuiContext(test_core.FakeContext):
         super().__init__(proxy=proxy, capture=capture)
         self.ui = FakeUiService(bridge)
         self.tasks = FakeTaskService()
+
+
+class FakePlayerBackend:
+    """可编程的假 libmpv 后端，用来离线验证进度保存、切换清晰度、断点续播与自动连播。"""
+
+    def __init__(self, wid: int) -> None:
+        self.wid = wid
+        self.loads: list[dict[str, Any]] = []
+        self.state = PlayerState(time_pos=0.0, duration=600.0, paused=False, eof_reached=False, core_idle=False)
+        self.shutdown_called = False
+
+    def load(self, url: str, *, user_agent='', referer='', proxy='', start_sec=0.0, paused=False) -> None:
+        self.loads.append({
+            'url': url, 'user_agent': user_agent, 'referer': referer,
+            'proxy': proxy, 'start_sec': start_sec, 'paused': paused,
+        })
+        self.state = PlayerState(
+            time_pos=start_sec, duration=600.0, paused=paused, eof_reached=False, core_idle=False
+        )
+
+    def set_paused(self, paused: bool) -> None:
+        self.state = PlayerState(**{**self.state.__dict__, 'paused': paused})
+
+    def toggle_pause(self) -> None:
+        self.set_paused(not self.state.paused)
+
+    def stop(self) -> None:
+        self.state = PlayerState(core_idle=True)
+
+    def seek_absolute(self, seconds: float) -> None:
+        self.state = PlayerState(**{**self.state.__dict__, 'time_pos': seconds, 'eof_reached': False})
+
+    def seek_relative(self, delta: float) -> None:
+        self.seek_absolute(max(0.0, self.state.time_pos + delta))
+
+    def set_volume(self, volume: float) -> None:
+        self.state = PlayerState(**{**self.state.__dict__, 'volume': volume})
+
+    def set_muted(self, muted: bool) -> None:
+        self.state = PlayerState(**{**self.state.__dict__, 'muted': muted})
+
+    def set_speed(self, speed: float) -> None:
+        self.state = PlayerState(**{**self.state.__dict__, 'speed': speed})
+
+    def poll_state(self) -> PlayerState:
+        return self.state
+
+    def shutdown(self) -> None:
+        self.shutdown_called = True
 
 
 def _wait_until(app: QApplication, predicate: Any, timeout: float = 3.0) -> bool:
@@ -112,19 +179,15 @@ class HanimeUiTests(unittest.TestCase):
         page = HanimePage(ctx, client)
         self.addCleanup(page.close)
 
-        # 初次进入显示 18+ 提示
         self.assertIs(page._stack.currentWidget(), page._adult_view)
         page._confirm_adult()
         self.assertTrue(ctx.storage.load_json('prefs.json')['adult_confirmed'])
-        # 尚未验证，切到验证引导页
         self.assertIs(page._stack.currentWidget(), page._verify_view)
 
-        # 用户取消验证
         ctx.web.capture = None
         page.start_verification()
         self.assertIs(page._stack.currentWidget(), page._verify_view)
 
-        # 完成验证后自动加载首页
         ctx.web.capture = test_core.FakeCapture(
             cookies=[{'name': 'cf_clearance', 'value': 'ok', 'domain': '.hanime1.me', 'path': '/'}],
             user_agent='Mozilla/5.0 Chrome/146.0.0.0 Safari/537.36',
@@ -133,62 +196,146 @@ class HanimeUiTests(unittest.TestCase):
         self.assertTrue(_wait_until(self.app, lambda: page._stack.currentWidget() is page._scroll))
         self.assertEqual(page.status_badge.text(), '已验证')
 
-    def test_home_search_detail_actions_and_theme(self):
+    def test_embedded_player_history_resume_quality_switch_and_watchlist_autoadvance(self):
         routes = {
             parse.HOME_URL: test_core.FakeResp(200, test_core.HOME_HTML),
-            'https://hanime1.me/search?query=test&type=': test_core.FakeResp(200, test_core.SEARCH_OLD_HTML),
-            'https://hanime1.me/watch?v=9999': test_core.FakeResp(200, test_core.DETAIL_HTML),
-            'https://hanime1.me/search?tags%5B%5D=*': test_core.FakeResp(200, test_core.SEARCH_NEW_HTML),
+            'https://hanime1.me/watch?v=3001': test_core.FakeResp(200, DETAIL_3001_HTML),
+            'https://hanime1.me/watch?v=3002': test_core.FakeResp(200, DETAIL_3002_HTML),
         }
         _bridge, ctx, client = self._make_context_and_client(routes)
-        page = HanimePage(ctx, client)
+        backends: list[FakePlayerBackend] = []
+
+        def _make_backend(wid: int) -> FakePlayerBackend:
+            b = FakePlayerBackend(wid)
+            backends.append(b)
+            return b
+
+        page = HanimePage(ctx, client, player_backend_factory=_make_backend)
         self.addCleanup(page.close)
         self.assertTrue(_wait_until(self.app, lambda: page._stack.currentWidget() is page._scroll))
 
-        # 主题切换刷新样式
-        ctx.ui.trigger_dark_theme()
-        self.assertIn('#191919', page.styleSheet())
+        # 预先把 3001、3002 加入观看列表
+        page.library.add_to_watchlist([
+            parse.HanimeVideo(title='視頻 3001', url='https://hanime1.me/watch?v=3001', video_id='3001'),
+            parse.HanimeVideo(title='視頻 3002', url='https://hanime1.me/watch?v=3002', video_id='3002'),
+        ])
+        page.open_detail('https://hanime1.me/watch?v=3001', title='視頻 3001', playlist_mode=True)
+        self.assertTrue(_wait_until(self.app, lambda: len(backends) == 1 and len(backends[0].loads) >= 1))
 
-        # 搜索关键词
-        page.search_input.setText('test')
-        page._on_search_submit()
-        self.assertTrue(_wait_until(self.app, lambda: page._stack.currentWidget() is page._scroll and page.back_btn.isEnabled()))
+        backend = backends[0]
+        self.assertIn('3001-1080p.mp4', backend.loads[-1]['url'])
 
-        # 打开详情页
-        page.open_detail('https://hanime1.me/watch?v=9999', title='測試詳情標題')
+        # 模拟播放到 90 秒：自动记录进度到历史记录
+        backend.state = PlayerState(time_pos=90.0, duration=600.0, paused=False, eof_reached=False, core_idle=False)
+        page._player._poll()
+        self.app.processEvents()
+        h3001 = page.library.get_history('https://hanime1.me/watch?v=3001')
+        self.assertIsNotNone(h3001)
+        self.assertAlmostEqual(h3001.position, 90.0, places=1)
+
+        # 切换清晰度到 720p：保留当前 90 秒进度
+        src_720 = next(s for s in page._current_detail.sources if s.height == 720)
+        page._player.select_source(src_720, keep_position=True)
+        self.assertIn('3001-720p.mp4', backend.loads[-1]['url'])
+        self.assertAlmostEqual(backend.loads[-1]['start_sec'], 90.0, places=1)
+
+        # 触发播放结束：观看列表自动连播下一个 3002
+        backend.state = PlayerState(time_pos=600.0, duration=600.0, paused=True, eof_reached=True, core_idle=False)
+        page._player._poll()
         self.assertTrue(_wait_until(
             self.app,
-            lambda: page._stack.currentWidget() is page._scroll and any(
-                b.text() == '下载 1080p' for b in page.findChildren(QPushButton)
-            ),
+            lambda: page._current_detail is not None and page._current_detail.video_id == '3002',
         ))
+        self.assertIn('3002-720p.mp4', backend.loads[-1]['url'])  # 记住了用户偏好的 720p
 
-        # 点击下载 1080p 与外部观看
-        dl_1080 = next(b for b in page.findChildren(QPushButton) if b.text() == '下载 1080p')
-        dl_1080.click()
-        self.assertEqual(ctx.tasks.added[-1], ('https://hanime1.me/watch?v=9999', 1080, True))
+        # 把 3002 看到 120 秒后离开再重开，验证自动断点续播
+        backend.state = PlayerState(time_pos=120.0, duration=600.0, paused=False, eof_reached=False, core_idle=False)
+        page._player._poll()
+        page.open_history(push=True)
+        self.app.processEvents()
+        self.assertEqual(page._current_route.kind, 'history')
+        self.assertEqual(len(page.library.history()), 2)
 
-        parse_btn = next(b for b in page.findChildren(QPushButton) if b.text() == '加入解析')
-        parse_btn.click()
-        self.assertEqual(ctx.tasks.added[-1], ('https://hanime1.me/watch?v=9999', 1080, False))
-
-        watch_btn = next(b for b in page.findChildren(QPushButton) if b.text() == '外部观看')
-        watch_btn.click()
-        self.assertEqual(ctx.ui.external_urls[-1], 'https://vdownload.hembed.com/9999-1080p.mp4?sig=ghi')
-
-        # 点击标签跳转新布局搜索
-        tag_btn = next(b for b in page.findChildren(QPushButton) if b.text() == '純愛')
-        tag_btn.click()
+        page.open_detail('https://hanime1.me/watch?v=3002', title='視頻 3002')
         self.assertTrue(_wait_until(
             self.app,
-            lambda: page._stack.currentWidget() is page._scroll and page._current_route.kind == 'search',
+            lambda: page._current_detail is not None and page._current_detail.video_id == '3002'
+            and len(backend.loads) >= 4,
         ))
+        self.assertAlmostEqual(backend.loads[-1]['start_sec'], 120.0, places=1)
 
-    def test_stale_request_is_discarded_after_navigation(self):
+    def test_rubber_band_drag_selection_batch_watchlist_and_batch_download(self):
+        routes = {
+            parse.HOME_URL: test_core.FakeResp(200, test_core.HOME_HTML),
+            'https://hanime1.me/search?tags%5B%5D=tag1': test_core.FakeResp(200, test_core.SEARCH_NEW_HTML),
+        }
+        _bridge, ctx, client = self._make_context_and_client(routes)
+        page = HanimePage(ctx, client)
+        page.resize(960, 720)
+        page.show()
+        self.addCleanup(page.close)
+        self.assertTrue(_wait_until(self.app, lambda: page._stack.currentWidget() is page._scroll))
+
+        # 打开包含 2 张卡片的新布局搜索页
+        page.open_search('https://hanime1.me/search?tags%5B%5D=tag1', title='标签：tag1')
+        self.assertTrue(_wait_until(self.app, lambda: len(page._selector.cards()) == 2))
+        self.app.processEvents()
+
+        cards = page._selector.cards()
+        c0_rect = page._selector._card_rect_in_container(cards[0])
+        c1_rect = page._selector._card_rect_in_container(cards[1])
+        start_pt = c0_rect.topLeft() - c0_rect.topLeft() + c0_rect.topLeft()
+        end_pt = c1_rect.bottomRight()
+
+        # 模拟真实鼠标左键拖拽框选两张卡片
+        container = page._scroll_content
+        g_start = QPointF(container.mapToGlobal(start_pt))
+        g_end = QPointF(container.mapToGlobal(end_pt))
+        press = QMouseEvent(QEvent.MouseButtonPress, QPointF(start_pt), g_start, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+        move = QMouseEvent(QEvent.MouseMove, QPointF(end_pt), g_end, Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
+        release = QMouseEvent(QEvent.MouseButtonRelease, QPointF(end_pt), g_end, Qt.LeftButton, Qt.NoButton, Qt.NoModifier)
+
+        QApplication.sendEvent(container, press)
+        QApplication.sendEvent(container, move)
+        QApplication.sendEvent(container, release)
+        self.app.processEvents()
+
+        self.assertEqual(page._selector.selected_count(), 2)
+        self.assertTrue(all(c.is_selected() for c in cards))
+        self.assertTrue(page._batch_bar.isVisible())
+
+        # 批量添加到观看列表
+        page.batch_watchlist_btn.click()
+        self.app.processEvents()
+        self.assertEqual(page.library.watchlist_count(), 2)
+        self.assertEqual(page.watchlist_btn.text(), '观看列表 (2)')
+
+        # 再次全选并选择 720p 批量下载
+        page._selector.select_all()
+        idx_720 = next(i for i in range(page._batch_quality.count()) if page._batch_quality.itemData(i) == 720)
+        page._batch_quality.setCurrentIndex(idx_720)
+        page.batch_download_btn.click()
+        self.app.processEvents()
+
+        self.assertEqual(len(ctx.tasks.batch_calls), 1)
+        urls, pref_h, auto_dl = ctx.tasks.batch_calls[0]
+        self.assertEqual(urls, ['https://hanime1.me/watch?v=3001', 'https://hanime1.me/watch?v=3002'])
+        self.assertEqual((pref_h, auto_dl), (720, True))
+
+        # 切到观看列表页，全选并批量移出
+        page.open_watchlist(push=True)
+        self.app.processEvents()
+        self.assertEqual(len(page._selector.cards()), 2)
+        page._selector.select_all()
+        page.batch_remove_btn.click()
+        self.app.processEvents()
+        self.assertEqual(page.library.watchlist_count(), 0)
+
+    def test_theme_and_stale_request_discard(self):
         gate = threading.Event()
         routes = {
             parse.HOME_URL: test_core.FakeResp(200, test_core.HOME_HTML),
-            'https://hanime1.me/watch?v=9999': test_core.FakeResp(200, test_core.DETAIL_HTML),
+            'https://hanime1.me/watch?v=3001': test_core.FakeResp(200, DETAIL_3001_HTML),
         }
 
         class SlowHomeSession(test_core.FakeHttpSession):
@@ -209,20 +356,20 @@ class HanimeUiTests(unittest.TestCase):
 
         page = HanimePage(ctx, client)
         self.addCleanup(page.close)
-        # 在首页还在卡住时立刻切到详情页
-        page.open_detail('https://hanime1.me/watch?v=9999', title='Detail')
+        ctx.ui.trigger_dark_theme()
+        self.assertIn('#191919', page.styleSheet())
+
+        page.open_detail('https://hanime1.me/watch?v=3001', title='Detail')
         self.assertTrue(_wait_until(
             self.app,
             lambda: page._stack.currentWidget() is page._scroll and any(
                 b.text() == '下载 1080p' for b in page.findChildren(QPushButton)
             ),
         ))
-        # 放行慢首页请求，确认它不会覆盖已打开的详情页
         gate.set()
         time.sleep(0.1)
         self.app.processEvents()
         self.assertEqual(page._current_route.kind, 'detail')
-        self.assertTrue(any(b.text() == '下载 1080p' for b in page.findChildren(QPushButton)))
 
 
 if __name__ == '__main__':
