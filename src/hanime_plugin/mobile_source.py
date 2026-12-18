@@ -11,6 +11,7 @@ from urllib.parse import urlencode
 
 from . import parse
 from .client import HanimeClient
+from .download_paths import per_favorite_subfolder, resolve_subfolder
 from .library import HistoryEntry, WatchItem, WatchLibrary
 
 PREFS_FILE = 'prefs.json'
@@ -234,16 +235,23 @@ class HanimeMediaSource:
 
     # ------------------------------------------------------------ 下载
 
-    def _effective_subfolder(self, explicit_sub: str | None = None, favorite_name: str = '') -> str:
+    def _find_collection(self, favorite_id: str = '', favorite_name: str = ''):
+        fid = str(favorite_id or '').strip()
+        if fid:
+            col = self.library.get_collection(fid)
+            if col is not None:
+                return col
+        fname = str(favorite_name or '').strip()
+        if fname:
+            return next((c for c in self.library.collections() if c.name == fname), None)
+        return None
+
+    def _effective_subfolder(self, explicit_sub: str | None = None, favorite_name: str = '',
+                             favorite_id: str = '') -> str:
         if isinstance(explicit_sub, str) and explicit_sub.strip():
             return explicit_sub.strip()
-        prefs = self._load_prefs()
-        if not prefs.get('separate_download_dir', True):
-            return ''
-        base = str(prefs.get('download_subfolder') or 'hanime').strip() or 'hanime'
-        if favorite_name and prefs.get('per_favorite_subfolder', False):
-            return f'{base}/{favorite_name.strip()}'
-        return base
+        collection = self._find_collection(favorite_id, favorite_name)
+        return resolve_subfolder(self._load_prefs(), collection)
 
     def download(
         self,
@@ -252,6 +260,7 @@ class HanimeMediaSource:
         subfolder: str | None = None,
         auto_download: bool = True,
         favorite_name: str = '',
+        favorite_id: str = '',
     ) -> dict[str, Any]:
         urls: list[str] = []
         for raw in items or ():
@@ -260,7 +269,8 @@ class HanimeMediaSource:
             v = _video_from_payload(raw)
             if v.url:
                 urls.append(v.url)
-        sub = self._effective_subfolder(subfolder, favorite_name=str(favorite_name or ''))
+        sub = self._effective_subfolder(subfolder, favorite_name=str(favorite_name or ''),
+                                        favorite_id=str(favorite_id or ''))
         h = int(prefer_height) if prefer_height and int(prefer_height) > 0 else None
         submitted = self.context.tasks.add_urls(
             urls,
@@ -282,6 +292,8 @@ class HanimeMediaSource:
                     'name': c.name,
                     'count': len(c.items),
                     'items': [_card_from_watch_item(it) for it in c.items],
+                    'subfolder': c.subfolder,
+                    'private': c.private,
                 }
                 for c in self.library.collections()
             ],
@@ -289,7 +301,8 @@ class HanimeMediaSource:
             'settings': {
                 'separate_download_dir': bool(prefs.get('separate_download_dir', True)),
                 'download_subfolder': str(prefs.get('download_subfolder') or 'hanime'),
-                'per_favorite_subfolder': bool(prefs.get('per_favorite_subfolder', False)),
+                'per_favorite_subfolder': per_favorite_subfolder(prefs),
+                'private_save': bool(prefs.get('private_save', False)),
             },
         }
 
@@ -311,6 +324,13 @@ class HanimeMediaSource:
             self.library.rename_collection(str(p.get('favorite_id') or ''), str(p.get('name') or '').strip())
         elif act == 'fav_delete':
             self.library.delete_collection(str(p.get('favorite_id') or ''))
+        elif act == 'fav_settings':
+            kwargs: dict[str, Any] = {}
+            if 'subfolder' in p:
+                kwargs['subfolder'] = str(p.get('subfolder') or '')
+            if 'private' in p:
+                kwargs['private'] = p.get('private')
+            self.library.update_collection_settings(str(p.get('favorite_id') or ''), **kwargs)
         elif act == 'fav_add':
             fav_ids = [str(x) for x in (p.get('favorite_ids') or ()) if x]
             vids = [_video_from_payload(it) for it in (p.get('items') or ()) if isinstance(it, dict)]
@@ -350,7 +370,12 @@ class HanimeMediaSource:
             sub = str(p.get('download_subfolder') or '').strip()
             prefs['separate_download_dir'] = bool(sub)
             prefs['download_subfolder'] = sub or 'hanime'
-            prefs['per_favorite_subfolder'] = bool(p.get('per_favorite_subfolder', False))
+            per_fav = bool(p.get('per_favorite_subfolder',
+                                 prefs.get('per_favorite_subfolder', prefs.get('collection_subfolder', False))))
+            prefs['per_favorite_subfolder'] = per_fav
+            prefs['collection_subfolder'] = per_fav
+            if 'private_save' in p:
+                prefs['private_save'] = bool(p.get('private_save'))
             self._save_prefs(prefs)
         elif act == 'clear_cache':
             self.client.clear_cache()

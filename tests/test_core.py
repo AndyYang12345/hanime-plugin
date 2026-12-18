@@ -489,6 +489,16 @@ class ClientAndExtractorTests(unittest.TestCase):
         ctx.storage.save_json('prefs.json', {'separate_download_dir': False})
         self.assertNotIn('vd_subfolder', ie._real_extract('https://hanime1.me/watch?v=9999'))
 
+        # 全局私密保存：目录名前面加 .（默认 .hanime），关闭独立目录时私密开关仍生效
+        ctx.storage.save_json('prefs.json', {'private_save': True})
+        self.assertEqual(ie._real_extract('https://hanime1.me/watch?v=9999')['vd_subfolder'], '.hanime')
+        ctx.storage.save_json('prefs.json', {'separate_download_dir': True, 'download_subfolder': 'my-hanime',
+                                              'private_save': True})
+        self.assertEqual(ie._real_extract('https://hanime1.me/watch?v=9999')['vd_subfolder'], '.my-hanime')
+        ctx.storage.save_json('prefs.json', {'separate_download_dir': True, 'download_subfolder': 'my-hanime',
+                                              'private_save': False})
+        self.assertEqual(ie._real_extract('https://hanime1.me/watch?v=9999')['vd_subfolder'], 'my-hanime')
+
         # 验证与宿主 core.build_options 兼容
         if HOST_ROOT.is_dir():
             if str(HOST_ROOT) not in sys.path:

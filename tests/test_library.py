@@ -126,6 +126,22 @@ class WatchLibraryTests(unittest.TestCase):
         self.assertEqual(fav_n, 2)
         self.assertEqual(len(lib2.collections()), 2)
 
+        # 收藏夹自定义目录 / 私密覆盖 + 持久化
+        updated = lib.update_collection_settings(c1.id, subfolder='精选v2', private=True)
+        self.assertEqual(updated.subfolder, '精选v2')
+        self.assertTrue(updated.private)
+        self.assertEqual(lib.get_collection(DEFAULT_COLLECTION_ID).private, None)
+        reloaded = WatchLibrary(storage)
+        col_reloaded = reloaded.get_collection(c1.id)
+        self.assertEqual((col_reloaded.subfolder, col_reloaded.private), ('精选v2', True))
+        with self.assertRaises(ValueError):
+            lib.update_collection_settings(c1.id, subfolder='../escape')
+        with self.assertRaises(ValueError):
+            lib.update_collection_settings('missing', subfolder='x')
+        backup2 = lib.export_backup()
+        self.assertEqual(backup2['collections'][1]['subfolder'], '精选v2')
+        self.assertTrue(backup2['collections'][1]['private'])
+
         lib.rename_collection(c1.id, '必看')
         self.assertEqual(lib.get_collection(c1.id).name, '必看')
         self.assertTrue(lib.delete_collection(c1.id))

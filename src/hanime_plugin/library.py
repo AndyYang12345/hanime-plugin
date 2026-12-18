@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from . import parse
+from .download_paths import clean_subfolder
 
 WATCHLIST_FILE = 'watchlist.json'
 HISTORY_FILE = 'history.json'
@@ -116,6 +117,8 @@ class Collection:
     name: str
     created_at: float = 0.0
     items: tuple[WatchItem, ...] = ()
+    subfolder: str = ''                # 收藏夹自定义下载目录名（不含前面的 .）
+    private: bool | None = None        # None 跟随全局私密设置；True 私密；False 普通
 
 
 @dataclass(frozen=True)
@@ -353,11 +356,14 @@ class WatchLibrary:
                     if it is not None and it.key not in seen_items:
                         seen_items.add(it.key)
                         items.append(it)
+                priv = col.get('private')
                 self._collections.append({
                     'id': cid,
                     'name': cname,
                     'created_at': float(col.get('created_at') or 0.0),
                     'items': items,
+                    'subfolder': clean_subfolder(str(col.get('subfolder') or '')),
+                    'private': priv if isinstance(priv, bool) else None,
                 })
 
         if not any(c['id'] == DEFAULT_COLLECTION_ID for c in self._collections):
@@ -366,6 +372,8 @@ class WatchLibrary:
                 'name': DEFAULT_COLLECTION_NAME,
                 'created_at': time.time(),
                 'items': [],
+                'subfolder': '',
+                'private': None,
             })
 
     def _save_watchlist_locked(self) -> None:
@@ -381,6 +389,8 @@ class WatchLibrary:
                 'name': c['name'],
                 'created_at': c['created_at'],
                 'items': [asdict(it) for it in c['items']],
+                'subfolder': c.get('subfolder') or '',
+                'private': c.get('private'),
             }
             for c in self._collections
         ]
@@ -392,6 +402,8 @@ class WatchLibrary:
             name=raw['name'],
             created_at=float(raw.get('created_at') or 0.0),
             items=tuple(raw['items']),
+            subfolder=raw.get('subfolder') or '',
+            private=raw.get('private') if isinstance(raw.get('private'), bool) else None,
         )
 
     # ------------------------------------------------------------ 自定义多收藏夹
@@ -434,6 +446,8 @@ class WatchLibrary:
                 'name': clean,
                 'created_at': time.time(),
                 'items': [],
+                'subfolder': '',
+                'private': None,
             }
             self._collections.append(raw)
             self._save_collections_locked()
@@ -452,6 +466,25 @@ class WatchLibrary:
             if any(c['id'] != col_id and c['name'].lower() == clean.lower() for c in self._collections):
                 raise ValueError(f'已存在同名收藏夹「{clean}」')
             target['name'] = clean
+            self._save_collections_locked()
+            return self._to_collection(target)
+
+    def update_collection_settings(self, col_id: str, *, subfolder: Any = ..., private: Any = ...) -> Collection:
+        """修改收藏夹的下载目录名 / 私密覆盖。private：None 跟随全局，True 私密，False 普通。"""
+        with self._lock:
+            target = next((c for c in self._collections if c['id'] == col_id), None)
+            if target is None:
+                raise ValueError('收藏夹不存在')
+            if subfolder is not ...:
+                raw_name = str(subfolder or '').strip()
+                cleaned = clean_subfolder(raw_name)
+                if raw_name and not cleaned:
+                    raise ValueError('下载目录名不合法')
+                target['subfolder'] = cleaned
+            if private is not ...:
+                if private is not None and not isinstance(private, bool):
+                    raise ValueError('私密设置必须是 true / false / null')
+                target['private'] = private
             self._save_collections_locked()
             return self._to_collection(target)
 
@@ -768,6 +801,8 @@ class WatchLibrary:
                         'name': c['name'],
                         'created_at': c['created_at'],
                         'items': [asdict(it) for it in c['items']],
+                        'subfolder': c.get('subfolder') or '',
+                        'private': c.get('private'),
                     }
                     for c in self._collections
                 ],
@@ -792,11 +827,14 @@ class WatchLibrary:
                     cid = str(raw_col.get('id') or f'col-{uuid.uuid4().hex[:8]}')
                     if any(c['id'] == cid for c in self._collections):
                         cid = f'col-{uuid.uuid4().hex[:8]}'
+                    priv = raw_col.get('private')
                     existing = {
                         'id': cid,
                         'name': cname[:40],
                         'created_at': float(raw_col.get('created_at') or time.time()),
                         'items': [],
+                        'subfolder': clean_subfolder(str(raw_col.get('subfolder') or '')),
+                        'private': priv if isinstance(priv, bool) else None,
                     }
                     self._collections.append(existing)
                 parsed_items = [it for r in (raw_col.get('items') or []) if (it := _parse_watch_item(r)) is not None]

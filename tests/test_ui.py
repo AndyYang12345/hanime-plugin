@@ -427,6 +427,23 @@ class HanimeUiTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(ctx.tasks.batch_calls[-1][3], 'hanime/精选')
 
+        # 全局私密保存：基准目录前加 .；收藏夹可单独覆盖，自定义目录名同样按私密策略加点
+        page._private_save = True
+        page._download_entire_collection(page.library.get_collection(col.id))
+        self.app.processEvents()
+        self.assertEqual(ctx.tasks.batch_calls[-1][3], '.hanime/精选')
+
+        col2 = page.library.update_collection_settings(col.id, subfolder='精选v2', private=False)
+        page._download_entire_collection(col2)
+        self.app.processEvents()
+        self.assertEqual(ctx.tasks.batch_calls[-1][3], '精选v2')
+
+        col3 = page.library.update_collection_settings(col.id, subfolder='精选v2', private=True)
+        page._download_entire_collection(col3)
+        self.app.processEvents()
+        self.assertEqual(ctx.tasks.batch_calls[-1][3], '.精选v2')
+        page._private_save = False
+
         # 收藏夹随机播放：进入队列播放并播完自动切到另一项
         page._start_collection_queue(col.id, start_index=0, shuffle=True, autoplay=True)
         self.assertTrue(_wait_until(

@@ -185,6 +185,42 @@ class MobileSourceEndToEndTest(unittest.TestCase):
             'hanime/精选',
         ))
 
+        # 全局私密保存开关 + 收藏夹自定义目录 / 私密覆盖
+        lib = call('library_action', {
+            'action': 'save_settings',
+            'payload': {'download_subfolder': 'hanime', 'per_favorite_subfolder': True, 'private_save': True},
+        })['data']
+        self.assertTrue(lib['settings']['private_save'])
+        lib = call('library_action', {
+            'action': 'fav_settings',
+            'payload': {'favorite_id': fav_id, 'subfolder': '精选v2', 'private': None},
+        })['data']
+        fav = next(f for f in lib['favorites'] if f['id'] == fav_id)
+        self.assertEqual((fav['subfolder'], fav['private']), ('精选v2', None))
+        r_dl = call('download', {'items': [v1], 'favorite_id': fav_id})
+        self.assertEqual(submitted_downloads[-1][-1], '.精选v2')
+
+        # 收藏夹单独设为「普通」：自定义目录名前不加点
+        call('library_action', {'action': 'fav_settings', 'payload': {'favorite_id': fav_id, 'subfolder': '精选v2', 'private': False}})
+        r_dl = call('download', {'items': [v1], 'favorite_id': fav_id})
+        self.assertEqual(submitted_downloads[-1][-1], '精选v2')
+
+        # 收藏夹清空自定义目录、覆盖为普通：走全局基准目录但不隐藏
+        call('library_action', {'action': 'fav_settings', 'payload': {'favorite_id': fav_id, 'subfolder': '', 'private': False}})
+        r_dl = call('download', {'items': [v1], 'favorite_id': fav_id})
+        self.assertEqual(submitted_downloads[-1][-1], 'hanime/精选')
+
+        # 跟随全局私密：.hanime/精选
+        call('library_action', {'action': 'fav_settings', 'payload': {'favorite_id': fav_id, 'subfolder': '', 'private': None}})
+        r_dl = call('download', {'items': [v1], 'favorite_id': fav_id})
+        self.assertEqual(submitted_downloads[-1][-1], '.hanime/精选')
+
+        # 恢复普通设置，后面的提取器测试期望 hanime
+        call('library_action', {
+            'action': 'save_settings',
+            'payload': {'download_subfolder': 'hanime', 'per_favorite_subfolder': True, 'private_save': False},
+        })
+
         # 5. 验证 yt-dlp HanimeIE 提取器在移动端也能直接工作并返回 vd_subfolder
         from app import core
         y = core.yt()

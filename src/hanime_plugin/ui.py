@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
 
 from . import anim, parse
 from .client import HanimeClient, HanimeClientError, VerificationRequiredError
+from .download_paths import per_favorite_subfolder, resolve_subfolder
 from .library import (
     DEFAULT_COLLECTION_ID,
     Collection,
@@ -122,7 +123,8 @@ class HanimePage(QWidget):
         self._auto_advance = bool(prefs.get('auto_advance', True))
         self._separate_dl_dir = bool(prefs.get('separate_download_dir', True))
         self._dl_subfolder = str(prefs.get('download_subfolder') or 'hanime').strip() or 'hanime'
-        self._collection_subfolder = bool(prefs.get('collection_subfolder', False))
+        self._private_save = bool(prefs.get('private_save', False))
+        self._collection_subfolder = per_favorite_subfolder(prefs)
 
         self._build_ui()
         self._apply_theme()
@@ -805,13 +807,14 @@ class HanimePage(QWidget):
         self._selector.clear_selection()
         self._on_selection_changed()
 
-    def _resolve_download_subfolder(self, *, collection_name: str = '') -> str | None:
-        if not self._separate_dl_dir:
-            return None
-        base = (self._dl_subfolder or 'hanime').strip() or 'hanime'
-        if collection_name and self._collection_subfolder:
-            return f'{base}/{collection_name}'
-        return base
+    def _resolve_download_subfolder(self, collection: Collection | None = None) -> str | None:
+        prefs = {
+            'separate_download_dir': self._separate_dl_dir,
+            'download_subfolder': self._dl_subfolder,
+            'private_save': self._private_save,
+            'per_favorite_subfolder': self._collection_subfolder,
+        }
+        return resolve_subfolder(prefs, collection) or None
 
     def _submit_urls(
         self,
@@ -819,9 +822,9 @@ class HanimePage(QWidget):
         *,
         prefer_height: int | None,
         auto_download: bool,
-        collection_name: str = '',
+        collection: Collection | None = None,
     ) -> int:
-        sub = self._resolve_download_subfolder(collection_name=collection_name)
+        sub = self._resolve_download_subfolder(collection)
         if hasattr(self.context.tasks, 'add_urls'):
             try:
                 return int(
@@ -917,15 +920,13 @@ class HanimePage(QWidget):
         urls = [v.url for v in videos if v.url]
         self._exit_batch_selection()
 
-        col_name = ''
+        col = None
         if self._current_route.kind == 'collections':
             col = self.library.get_collection(self._active_collection_id)
-            if col is not None:
-                col_name = col.name
 
         def _commit() -> None:
             added = self._submit_urls(
-                urls, prefer_height=height, auto_download=auto_download, collection_name=col_name
+                urls, prefer_height=height, auto_download=auto_download, collection=col
             )
             action = '加入下载队列' if auto_download else '加入解析列表'
             if added > 0:
@@ -1885,6 +1886,12 @@ class HanimePage(QWidget):
         new_btn.clicked.connect(self._create_collection_from_page)
         top_row.addWidget(new_btn)
 
+        dir_btn = QPushButton('目录设置')
+        dir_btn.setObjectName('hanimeBtn')
+        dir_btn.setToolTip('给这个收藏夹指定单独的下载目录和私密策略')
+        dir_btn.clicked.connect(lambda: self._edit_collection_settings(active))
+        top_row.addWidget(dir_btn)
+
         rename_btn = QPushButton('重命名')
         rename_btn.setObjectName('hanimeBtn')
         rename_btn.clicked.connect(lambda: self._rename_active_collection(active))
@@ -1984,10 +1991,10 @@ class HanimePage(QWidget):
                 dl_b = QPushButton('下载')
                 dl_b.setObjectName('hanimeMiniBtn')
                 dl_b.clicked.connect(
-                    lambda _=False, u=item.url, cn=active.name, t=card.thumb: self._fly_to_download(
+                    lambda _=False, u=item.url, c=active, t=card.thumb: self._fly_to_download(
                         self._capture_widget_source(t),
-                        lambda url=u, name=cn: self._submit_urls(
-                            [url], prefer_height=None, auto_download=True, collection_name=name
+                        lambda url=u, col=c: self._submit_urls(
+                            [url], prefer_height=None, auto_download=True, collection=col
                         ),
                     )
                 )
@@ -2028,6 +2035,29 @@ class HanimePage(QWidget):
         if col is not None:
             self.context.ui.notify(f'已创建收藏夹「{col.name}」', 'ok')
             self.open_collections(col.id, push=False)
+
+    def _edit_collection_settings(self, col: Collection) -> None:
+        name, ok = QInputDialog.getText(
+            self,
+            '收藏夹目录设置',
+            '自定义下载目录名（留空则用全局目录 / 按收藏夹名分子目录；私密时目录名前会自动加 .）：',
+            text=col.subfolder,
+        )
+        if not ok:
+            return
+        choices = ['跟随全局设置', '私密（目录名前加 .）', '普通（不加 .）']
+        current = 0 if col.private is None else (1 if col.private else 2)
+        choice, ok = QInputDialog.getItem(self, '收藏夹目录设置', '私密保存策略：', choices, current, False)
+        if not ok:
+            return
+        private = None if choice == choices[0] else (choice == choices[1])
+        try:
+            self.library.update_collection_settings(col.id, subfolder=name, private=private)
+        except ValueError as e:
+            self.context.ui.notify(str(e), 'error')
+            return
+        self.open_collections(col.id, push=False)
+        self.context.ui.notify(f'已更新收藏夹「{col.name}」的目录设置', 'ok')
 
     def _rename_active_collection(self, col: Collection) -> None:
         new_name, ok = QInputDialog.getText(self, '重命名收藏夹', '请输入新的收藏夹名称：', text=col.name)
@@ -2077,7 +2107,7 @@ class HanimePage(QWidget):
         sources = self._capture_cards_sources(self._selector.cards())
 
         def _commit() -> None:
-            added = self._submit_urls(urls, prefer_height=None, auto_download=True, collection_name=col.name)
+            added = self._submit_urls(urls, prefer_height=None, auto_download=True, collection=col)
             if added > 0:
                 self.context.ui.notify(f'已将收藏夹「{col.name}」的 {added} 个视频加入下载队列', 'ok')
 
@@ -2134,6 +2164,10 @@ class HanimePage(QWidget):
         col_sub_chk.setChecked(self._collection_subfolder)
         dl_lay.addWidget(col_sub_chk)
 
+        priv_chk = QCheckBox('私密保存：目录名前加 .（隐藏目录，如 .hanime；单个收藏夹可在「收藏夹 → 目录设置」里单独覆盖）')
+        priv_chk.setChecked(self._private_save)
+        dl_lay.addWidget(priv_chk)
+
         path_lbl = QLabel(f'当前存储路径：{self._target_download_path() or "（跟随宿主下载目录）"}')
         path_lbl.setObjectName('hanimeMeta')
         path_lbl.setWordWrap(True)
@@ -2149,9 +2183,12 @@ class HanimePage(QWidget):
             clean_sub = sub_input.text().strip().replace('\\', '/').strip('/') or 'hanime'
             self._dl_subfolder = clean_sub
             self._collection_subfolder = col_sub_chk.isChecked()
+            self._private_save = priv_chk.isChecked()
             self._save_prefs(
                 separate_download_dir=self._separate_dl_dir,
                 download_subfolder=self._dl_subfolder,
+                private_save=self._private_save,
+                per_favorite_subfolder=self._collection_subfolder,
                 collection_subfolder=self._collection_subfolder,
             )
             sub_input.setText(self._dl_subfolder)
@@ -2725,14 +2762,12 @@ class HanimePage(QWidget):
     ) -> None:
         height = source.height if source.height > 0 else None
         sources = self._capture_widget_source(source_widget) if source_widget is not None else []
-        col_name = ''
+        col = None
         if self._queue.is_active() and self._queue.kind == 'collection':
             col = self.library.get_collection(self._queue.source_id)
-            if col is not None:
-                col_name = col.name
         self._fly_to_download(
             sources,
             lambda: self._submit_urls(
-                [page_url], prefer_height=height, auto_download=auto_download, collection_name=col_name
+                [page_url], prefer_height=height, auto_download=auto_download, collection=col
             ),
         )
