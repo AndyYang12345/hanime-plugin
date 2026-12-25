@@ -8,11 +8,18 @@ from __future__ import annotations
 import json
 import random
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import unquote, urlencode, urlparse
 
 from . import parse
 from .client import HanimeClient
-from .download_paths import effective_private, per_favorite_subfolder, resolve_subfolder
+from .download_paths import (
+    DEFAULT_SUBFOLDER,
+    clean_subfolder,
+    effective_private,
+    per_favorite_subfolder,
+    resolve_root_subfolder,
+    resolve_subfolder,
+)
 from .library import HistoryEntry, WatchItem, WatchLibrary
 
 PREFS_FILE = 'prefs.json'
@@ -142,7 +149,29 @@ class HanimeMediaSource:
             return out
         return card
 
-    def _card_from_download_record(self, rec: dict[str, Any]) -> dict[str, Any]:
+    def _group_root_subfolder(self, prefs: dict[str, Any] | None = None) -> str:
+        p = prefs if prefs is not None else self._load_prefs()
+        is_mobile = str(getattr(self.context, 'platform', 'desktop') or 'desktop') != 'desktop'
+        return resolve_root_subfolder(p, force_app_private=is_mobile)
+
+    @staticmethod
+    def _infer_group(filepath: str, base_name: str, known_groups: set[str]) -> str:
+        if not filepath:
+            return ''
+        raw = unquote(urlparse(filepath).path) if filepath.startswith(('file://', 'content://')) else filepath
+        parts = [seg for seg in raw.replace('\\', '/').split('/') if seg]
+        if len(parts) < 2:
+            return ''
+        parent = parts[-2]
+        if parent in known_groups:
+            return parent
+        clean_base = (base_name or DEFAULT_SUBFOLDER).lstrip('.').lower()
+        if len(parts) >= 3 and parts[-3].lstrip('.').lower() == clean_base and not parent.startswith('.'):
+            return parent
+        return ''
+
+    def _card_from_download_record(self, rec: dict[str, Any], *, base_name: str = DEFAULT_SUBFOLDER,
+                                   known_groups: set[str] | None = None) -> dict[str, Any]:
         url = str(rec.get('url') or '')
         vid = parse.extract_video_id(url) or f'dl-{rec.get("id") or 0}'
         meta = self.library.get_cached_meta(vid if parse.extract_video_id(url) else url)
@@ -150,7 +179,10 @@ class HanimeMediaSource:
         title = str(rec.get('title') or '') or meta.get('title') or vid
         quality = str(rec.get('quality') or '')
         size = int(rec.get('size') or 0)
-        parts = [p for p in (quality, _fmt_size(size), meta.get('author', '')) if p]
+        exists = bool(rec.get('exists') and rec.get('filepath'))
+        fp = str(rec.get('filepath') or '')
+        grp = self._infer_group(fp, base_name, known_groups or set()) if exists else ''
+        parts = [p for p in (quality, _fmt_size(size), grp, '文件丢失' if not exists else meta.get('author', '')) if p]
         return {
             'id': vid,
             'title': title,
@@ -159,11 +191,13 @@ class HanimeMediaSource:
             'duration': meta.get('duration', ''),
             'watch_url': url or (parse.build_watch_url(vid) if vid.isdigit() else ''),
             'progress_text': hist.progress_text() if hist is not None else '',
-            'local_uri': str(rec.get('filepath') or '') if rec.get('exists') else '',
+            'local_uri': fp if exists else '',
             'local_quality': quality,
             'local_size': size,
             'record_id': int(rec.get('id') or 0),
-            'downloaded': bool(rec.get('exists') and rec.get('filepath')),
+            'downloaded': exists,
+            'exists': exists,
+            'group': grp,
         }
 
     # ------------------------------------------------------------ 状态与验证
@@ -424,25 +458,42 @@ class HanimeMediaSource:
         )
         return {'submitted': int(submitted), 'subfolder': sub}
 
-    def downloads_snapshot(self) -> dict[str, Any]:
+    def downloads_snapshot(self, *, message: str = '', purged: int = 0) -> dict[str, Any]:
+        prefs = self._load_prefs()
+        base_name = str(prefs.get('download_subfolder') or DEFAULT_SUBFOLDER).lstrip('.') or DEFAULT_SUBFOLDER
+        root_sub = self._group_root_subfolder(prefs)
         list_tasks_fn = getattr(self.context.tasks, 'list_tasks', None)
         tasks = list_tasks_fn(platform=PLATFORM_NAME) if callable(list_tasks_fn) else []
+        groups_fn = getattr(self.context.tasks, 'local_groups', None)
+        groups = groups_fn(root_sub) if callable(groups_fn) else []
+        known_groups = {str(g.get('name') or '') for g in groups if isinstance(g, dict) and g.get('name')}
         rows = self._host_downloads(limit=400)
-        downloads = [self._card_from_download_record(r) for r in rows]
+        downloads = [self._card_from_download_record(r, base_name=base_name, known_groups=known_groups) for r in rows]
+        missing_count = sum(1 for d in downloads if not d.get('exists'))
         active = sum(
             1 for t in tasks
             if str(t.get('status') or '') in ('queued', 'running', 'merging', 'converting', 'burning', 'saving', 'finishing')
         )
-        return {
+        out: dict[str, Any] = {
             'tasks': tasks,
             'downloads': downloads,
+            'groups': groups,
             'active_count': active,
             'downloaded_count': len(downloads),
+            'missing_count': missing_count,
+            'root_subfolder': root_sub,
         }
+        if message:
+            out['message'] = message
+        if purged:
+            out['purged'] = int(purged)
+        return out
 
     def download_action(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         p = payload if isinstance(payload, dict) else {}
         act = str(action or '').strip()
+        msg = ''
+        purged = 0
         task_act_map = {
             'task_pause': 'pause',
             'task_resume': 'resume',
@@ -461,6 +512,52 @@ class HanimeMediaSource:
             if callable(fn):
                 for rid in rids:
                     fn(rid, delete_file=del_file)
+        elif act == 'purge_missing':
+            fn = getattr(self.context.tasks, 'purge_missing_downloads', None)
+            if callable(fn):
+                purged = int(fn(platform=PLATFORM_NAME) or 0)
+                msg = f'已清理 {purged} 条失效记录' if purged else '所有下载记录文件均有效'
+        elif act in ('group_create', 'group_rename', 'group_delete'):
+            fn = getattr(self.context.tasks, 'manage_local_group', None)
+            if callable(fn):
+                op = act.split('_', 1)[1]
+                root_sub = self._group_root_subfolder()
+                res = fn(
+                    root_sub,
+                    op,
+                    str(p.get('name') or ''),
+                    new_name=str(p.get('new_name') or ''),
+                    delete_files=bool(p.get('delete_files', False)),
+                )
+                if not res.get('ok'):
+                    raise ValueError(str(res.get('message') or '分组操作失败'))
+                msg = str(res.get('message') or '')
+        elif act == 'move_downloads':
+            rids = [int(x) for x in (p.get('record_ids') or ()) if str(x).isdigit()]
+            group_name = clean_subfolder(str(p.get('group') or '')).lstrip('.')
+            root_sub = self._group_root_subfolder()
+            target_sub = f'{root_sub}/{group_name}' if group_name else root_sub
+            fn = getattr(self.context.tasks, 'move_download', None)
+            moved_cnt = 0
+            last_err = ''
+            if callable(fn):
+                for rid in rids:
+                    res = fn(rid, target_sub)
+                    if isinstance(res, dict) and res.get('ok'):
+                        moved_cnt += 1
+                    elif isinstance(res, dict) and res.get('message'):
+                        last_err = str(res['message'])
+            if moved_cnt == 0 and last_err:
+                raise ValueError(last_err)
+            dest_label = f'分组「{group_name}」' if group_name else '根目录'
+            msg = f'已移动 {moved_cnt} 个视频到{dest_label}'
+        elif act == 'export_local':
+            fn = getattr(self.context.tasks, 'export_local', None)
+            if callable(fn):
+                res = fn(str(p.get('uri') or ''), str(p.get('name') or ''))
+                if not res.get('ok'):
+                    raise ValueError(str(res.get('message') or '导出失败'))
+                msg = str(res.get('message') or '')
         elif act == 'open_local':
             uri = str(p.get('uri') or '')
             fn = getattr(self.context.tasks, 'open_local', None)
@@ -468,7 +565,7 @@ class HanimeMediaSource:
                 fn(uri, reveal=bool(p.get('reveal', False)))
         else:
             raise ValueError(f'未知的下载操作：{act}')
-        return self.downloads_snapshot()
+        return self.downloads_snapshot(message=msg, purged=purged)
 
     # ------------------------------------------------------------ 本地库与队列
 

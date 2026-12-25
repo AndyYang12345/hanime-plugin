@@ -1,11 +1,11 @@
 {
   "id": "hanime",
   "name": "Hanime",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "api_version": 1,
   "entry": "hanime_plugin:register",
   "min_host_version": "2.8.1",
-  "description": "驻内小应用式 Hanime1 插件：支持浏览、搜索、内置/离线本地播放（Media3 手势与 libmpv）、插件内下载队列与本地已下载视频管理、自定义多收藏夹（离线连播）、固定子目录 .nomedia 私密模式与 App 私有库。",
+  "description": "驻内小应用式 Hanime1 插件：支持独立私有库与鸿蒙隐藏目录、本地分组文件夹管理（新建/重命名/删除/移动/导出）、一键清理失效下载记录、内置/离线本地播放（Media3 手势与 libmpv）与多收藏夹离线连播。",
   "author": "AndyYang12345",
   "license": "GPL-3.0",
   "homepage": "",

@@ -489,14 +489,14 @@ class ClientAndExtractorTests(unittest.TestCase):
         ctx.storage.save_json('prefs.json', {'separate_download_dir': False})
         self.assertNotIn('vd_subfolder', ie._real_extract('https://hanime1.me/watch?v=9999'))
 
-        # 私密模式：保持固定子目录名（通过 .nomedia 隐藏，不再改成 .hanime）；开启 App 私有库时带 @app/ 前缀
+        # 私密模式：外部目录使用点号隐藏目录（适配鸿蒙无法建 .nomedia）；开启 App 私有库时带 @app/ 前缀
         ctx.storage.save_json('prefs.json', {'private_save': True})
-        self.assertEqual(ie._real_extract('https://hanime1.me/watch?v=9999')['vd_subfolder'], 'hanime')
+        self.assertEqual(ie._real_extract('https://hanime1.me/watch?v=9999')['vd_subfolder'], '.hanime')
         ctx.storage.save_json('prefs.json', {'separate_download_dir': True, 'download_subfolder': 'my-hanime',
                                               'private_save': True})
-        self.assertEqual(ie._real_extract('https://hanime1.me/watch?v=9999')['vd_subfolder'], 'my-hanime')
+        self.assertEqual(ie._real_extract('https://hanime1.me/watch?v=9999')['vd_subfolder'], '.my-hanime')
         ctx.storage.save_json('prefs.json', {'separate_download_dir': True, 'download_subfolder': 'my-hanime',
-                                              'use_app_private': True})
+                                              'use_app_private': True, 'private_save': True})
         self.assertEqual(ie._real_extract('https://hanime1.me/watch?v=9999')['vd_subfolder'], '@app/my-hanime')
         ctx.storage.save_json('prefs.json', {'separate_download_dir': True, 'download_subfolder': 'my-hanime',
                                               'private_save': False, 'use_app_private': False})

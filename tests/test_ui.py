@@ -427,11 +427,11 @@ class HanimeUiTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(ctx.tasks.batch_calls[-1][3], 'hanime/精选')
 
-        # 全局私密保存：保持固定目录名不改名（通过 .nomedia 隐藏），收藏夹自定义目录名同样不加点
+        # 外部目录私密保存：使用点号隐藏目录（适配鸿蒙无法生成 .nomedia）
         page._private_save = True
         page._download_entire_collection(page.library.get_collection(col.id))
         self.app.processEvents()
-        self.assertEqual(ctx.tasks.batch_calls[-1][3], 'hanime/精选')
+        self.assertEqual(ctx.tasks.batch_calls[-1][3], '.hanime/精选')
 
         col2 = page.library.update_collection_settings(col.id, subfolder='精选v2', private=False)
         page._download_entire_collection(col2)
@@ -441,7 +441,7 @@ class HanimeUiTests(unittest.TestCase):
         col3 = page.library.update_collection_settings(col.id, subfolder='精选v2', private=True)
         page._download_entire_collection(col3)
         self.app.processEvents()
-        self.assertEqual(ctx.tasks.batch_calls[-1][3], '精选v2')
+        self.assertEqual(ctx.tasks.batch_calls[-1][3], '.精选v2')
         page._private_save = False
 
         # 打开「本地下载」页不报错

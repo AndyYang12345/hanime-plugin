@@ -127,6 +127,7 @@ class HanimePage(QWidget):
         self._private_save = bool(prefs.get('private_save', False))
         self._collection_subfolder = per_favorite_subfolder(prefs)
         self._col_local_only = False
+        self._active_dl_group = ''
         self._dl_poll_timer = QTimer(self)
         self._dl_poll_timer.setInterval(2000)
         self._dl_poll_timer.timeout.connect(self._poll_downloads_if_active)
@@ -1888,7 +1889,29 @@ class HanimePage(QWidget):
         self._clear_scroll()
         list_tasks_fn = getattr(self.context.tasks, 'list_tasks', None)
         tasks = list_tasks_fn(platform='Hanime') if callable(list_tasks_fn) else []
-        records = self._host_downloads()
+        root_sub = self._resolve_download_subfolder() or ''
+        groups_fn = getattr(self.context.tasks, 'local_groups', None)
+        groups = groups_fn(root_sub) if callable(groups_fn) else []
+        known_groups = {str(g.get('name') or '') for g in groups if isinstance(g, dict) and g.get('name')}
+        if self._active_dl_group and self._active_dl_group != '__root__' and self._active_dl_group not in known_groups:
+            self._active_dl_group = ''
+
+        all_records = self._host_downloads()
+        missing_count = sum(1 for r in all_records if not (r.get('exists') and r.get('filepath')))
+
+        def _rec_group(rec: dict[str, Any]) -> str:
+            fp = str(rec.get('filepath') or '')
+            if not (rec.get('exists') and fp):
+                return ''
+            parent = os.path.basename(os.path.dirname(fp))
+            return parent if parent in known_groups else ''
+
+        if self._active_dl_group == '__root__':
+            records = [r for r in all_records if _rec_group(r) == '']
+        elif self._active_dl_group:
+            records = [r for r in all_records if _rec_group(r) == self._active_dl_group]
+        else:
+            records = all_records
         playable = [r for r in records if r.get('exists') and r.get('filepath')]
 
         active_tasks = [
@@ -1910,16 +1933,61 @@ class HanimePage(QWidget):
         play_shuf.setEnabled(bool(playable))
         play_shuf.clicked.connect(lambda: self._start_downloads_queue(playable, start_index=0, shuffle=True, autoplay=True))
 
+        purge_btn = QPushButton(f'清理失效 ({missing_count})' if missing_count else '清理失效')
+        purge_btn.setObjectName('hanimeDangerBtn' if missing_count else 'hanimeBtn')
+        purge_btn.clicked.connect(self._purge_missing_downloads)
+
         open_dir = QPushButton('打开下载目录')
         open_dir.setObjectName('hanimeBtn')
         open_dir.clicked.connect(self._open_hanime_download_dir)
 
         self._scroll_layout.addLayout(
             self._build_grid_hint_bar(
-                f'本地下载（进行中 {len(active_tasks)} · 本地文件 {len(playable)}）',
-                [play_seq, play_shuf, open_dir],
+                f'本地下载（进行中 {len(active_tasks)} · 本地可用 {len(playable)} · 失效 {missing_count}）',
+                [play_seq, play_shuf, purge_btn, open_dir],
             )
         )
+
+        # 本地分组文件夹管理栏
+        grp_panel = QFrame()
+        grp_panel.setObjectName('hanimePanel')
+        gl = QHBoxLayout(grp_panel)
+        gl.setContentsMargins(14, 8, 14, 8)
+        gl.setSpacing(6)
+        pills_wrap = QWidget()
+        pills_lay = FlowLayout(pills_wrap, h_spacing=6, v_spacing=6)
+
+        def _set_grp(g: str) -> None:
+            self._active_dl_group = g
+            self._render_downloads(self._gen)
+
+        for key, lbl in [('', f'全部 ({len(all_records)})'), ('__root__', '未分组')] + [
+            (str(g['name']), f'{g["name"]} ({g.get("count", 0)})') for g in groups
+        ]:
+            b = QPushButton(lbl)
+            b.setObjectName('hanimePrimaryBtn' if self._active_dl_group == key else 'hanimeChip')
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _=False, k=key: _set_grp(k))
+            pills_lay.addWidget(b)
+
+        new_grp_btn = QPushButton('+ 新建分组')
+        new_grp_btn.setObjectName('hanimeBtn')
+        new_grp_btn.clicked.connect(lambda: self._create_local_group(root_sub))
+        pills_lay.addWidget(new_grp_btn)
+
+        if self._active_dl_group and self._active_dl_group != '__root__':
+            ren_btn = QPushButton('重命名分组')
+            ren_btn.setObjectName('hanimeBtn')
+            ren_btn.clicked.connect(lambda: self._rename_local_group(root_sub, self._active_dl_group))
+            pills_lay.addWidget(ren_btn)
+
+            del_grp_btn = QPushButton('删除分组')
+            del_grp_btn.setObjectName('hanimeDangerBtn')
+            del_grp_btn.clicked.connect(lambda: self._delete_local_group(root_sub, self._active_dl_group))
+            pills_lay.addWidget(del_grp_btn)
+
+        gl.addWidget(pills_wrap, 1)
+        self._scroll_layout.addWidget(grp_panel)
 
         # 进行中的下载任务面板
         if tasks:
@@ -2010,6 +2078,7 @@ class HanimePage(QWidget):
                         if exists else None
                     ),
                     extra_menu_actions=[
+                        ('移至本地分组…', lambda i=rid, rs=root_sub, gs=groups: self._move_download_to_group(i, rs, gs)),
                         ('在外部播放器打开', lambda p=fp: self._open_local_file(p, reveal=False)),
                         ('打开文件所在位置', lambda p=fp: self._open_local_file(p, reveal=True)),
                         ('仅删除下载记录', lambda i=rid: self._delete_download_record(i, delete_file=False)),
@@ -2047,6 +2116,65 @@ class HanimePage(QWidget):
             self._render_downloads(self._gen)
         else:
             self.context.ui.notify('删除失败', 'error')
+
+    def _purge_missing_downloads(self) -> None:
+        fn = getattr(self.context.tasks, 'purge_missing_downloads', None)
+        if not callable(fn):
+            self.context.ui.notify('当前宿主不支持清理失效记录', 'error')
+            return
+        n = int(fn(platform='Hanime') or 0)
+        self.context.ui.notify(f'已清理 {n} 条失效下载记录' if n else '所有下载记录的本地文件均有效', 'ok')
+        self._render_downloads(self._gen)
+
+    def _create_local_group(self, root_sub: str) -> None:
+        name, ok = QInputDialog.getText(self, '新建本地分组', '请输入分组文件夹名称：')
+        if not ok or not name.strip():
+            return
+        fn = getattr(self.context.tasks, 'manage_local_group', None)
+        if callable(fn):
+            res = fn(root_sub, 'create', name.strip())
+            self.context.ui.notify(str(res.get('message') or '操作完成'), 'ok' if res.get('ok') else 'error')
+            self._render_downloads(self._gen)
+
+    def _rename_local_group(self, root_sub: str, old_name: str) -> None:
+        new_name, ok = QInputDialog.getText(self, f'重命名分组「{old_name}」', '新分组名称：', text=old_name)
+        if not ok or not new_name.strip() or new_name.strip() == old_name:
+            return
+        fn = getattr(self.context.tasks, 'manage_local_group', None)
+        if callable(fn):
+            res = fn(root_sub, 'rename', old_name, new_name=new_name.strip())
+            if res.get('ok'):
+                self._active_dl_group = str(res.get('name') or new_name.strip())
+            self.context.ui.notify(str(res.get('message') or '操作完成'), 'ok' if res.get('ok') else 'error')
+            self._render_downloads(self._gen)
+
+    def _delete_local_group(self, root_sub: str, name: str) -> None:
+        del_files = self.context.ui.confirm(
+            f'删除分组「{name}」',
+            '点击「确定」将同时删除该分组内的本地视频文件；点击「取消」则仅删除分组文件夹并将视频移回根目录。',
+            ok='连文件一起删除',
+            danger=True,
+        )
+        fn = getattr(self.context.tasks, 'manage_local_group', None)
+        if callable(fn):
+            res = fn(root_sub, 'delete', name, delete_files=del_files)
+            if res.get('ok'):
+                self._active_dl_group = ''
+            self.context.ui.notify(str(res.get('message') or '操作完成'), 'ok' if res.get('ok') else 'error')
+            self._render_downloads(self._gen)
+
+    def _move_download_to_group(self, record_id: int, root_sub: str, groups: list[dict[str, Any]]) -> None:
+        choices = ['（根目录 / 未分组）'] + [str(g['name']) for g in groups if g.get('name')]
+        picked, ok = QInputDialog.getItem(self, '移至本地分组', '选择目标分组：', choices, 0, False)
+        if not ok:
+            return
+        grp = '' if picked == choices[0] else picked
+        target = f'{root_sub}/{grp}' if (root_sub and grp) else (grp or root_sub)
+        fn = getattr(self.context.tasks, 'move_download', None)
+        if callable(fn):
+            res = fn(record_id, target)
+            self.context.ui.notify(str(res.get('message') or '已移动'), 'ok' if res.get('ok') else 'error')
+            self._render_downloads(self._gen)
 
     def _render_watchlist(self, gen: int) -> None:
         self._refresh_nav_counts()
@@ -2484,7 +2612,7 @@ class HanimePage(QWidget):
         col_sub_chk.setChecked(self._collection_subfolder)
         dl_lay.addWidget(col_sub_chk)
 
-        priv_chk = QCheckBox('私密模式：在固定下载子目录内写入 .nomedia 隐藏标记（不再更改目录名，已下载文件不失联）')
+        priv_chk = QCheckBox('私密隐藏：存为点号开头的隐藏目录（如 .hanime；适配鸿蒙/安卓等不支持 .nomedia 的系统）')
         priv_chk.setChecked(self._private_save)
         dl_lay.addWidget(priv_chk)
 
