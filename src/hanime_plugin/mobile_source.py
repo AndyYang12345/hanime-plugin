@@ -139,13 +139,18 @@ class HanimeMediaSource:
     def _enrich_card(self, card: dict[str, Any], local_idx: dict[str, dict[str, Any]]) -> dict[str, Any]:
         key = str(card.get('id') or '') or parse.extract_video_id(str(card.get('watch_url') or ''))
         rec = local_idx.get(key) or local_idx.get(str(card.get('watch_url') or ''))
-        if rec:
+        hist = self.library.get_history(key) if key else None
+        resume = float(hist.position) if (hist is not None and not hist.completed and hist.position >= 3.0) else 0.0
+        if rec or resume > 0.0:
             out = dict(card)
-            out['local_uri'] = str(rec.get('filepath') or '')
-            out['local_quality'] = str(rec.get('quality') or '')
-            out['local_size'] = int(rec.get('size') or 0)
-            out['record_id'] = int(rec.get('id') or 0)
-            out['downloaded'] = True
+            if rec:
+                out['local_uri'] = str(rec.get('filepath') or '')
+                out['local_quality'] = str(rec.get('quality') or '')
+                out['local_size'] = int(rec.get('size') or 0)
+                out['record_id'] = int(rec.get('id') or 0)
+                out['downloaded'] = True
+            if resume > 0.0:
+                out['resume_pos'] = resume
             return out
         return card
 
@@ -183,6 +188,7 @@ class HanimeMediaSource:
         fp = str(rec.get('filepath') or '')
         grp = self._infer_group(fp, base_name, known_groups or set()) if exists else ''
         parts = [p for p in (quality, _fmt_size(size), grp, '文件丢失' if not exists else meta.get('author', '')) if p]
+        resume = float(hist.position) if (hist is not None and not hist.completed and hist.position >= 3.0) else 0.0
         return {
             'id': vid,
             'title': title,
@@ -198,6 +204,7 @@ class HanimeMediaSource:
             'downloaded': exists,
             'exists': exists,
             'group': grp,
+            'resume_pos': resume,
         }
 
     # ------------------------------------------------------------ 状态与验证
@@ -517,6 +524,22 @@ class HanimeMediaSource:
             if callable(fn):
                 purged = int(fn(platform=PLATFORM_NAME) or 0)
                 msg = f'已清理 {purged} 条失效记录' if purged else '所有下载记录文件均有效'
+        elif act == 'scan_local':
+            fn = getattr(self.context.tasks, 'scan_local_downloads', None)
+            if callable(fn):
+                prefs = self._load_prefs()
+                base_name = str(prefs.get('download_subfolder') or DEFAULT_SUBFOLDER).lstrip('.') or DEFAULT_SUBFOLDER
+                cands: list[str] = [f'@app/{base_name}', base_name, f'.{base_name}']
+                for c in self.library.collections():
+                    sub_raw = clean_subfolder(c.subfolder).lstrip('.') if c.subfolder else ''
+                    if sub_raw:
+                        for x in (f'@app/{sub_raw}', sub_raw, f'.{sub_raw}'):
+                            if x not in cands:
+                                cands.append(x)
+                res = fn(cands, platform=PLATFORM_NAME)
+                if not isinstance(res, dict) or not res.get('ok'):
+                    raise ValueError(str((res or {}).get('message') or '扫描本地视频失败'))
+                msg = str(res.get('message') or '扫描完成')
         elif act in ('group_create', 'group_rename', 'group_delete'):
             fn = getattr(self.context.tasks, 'manage_local_group', None)
             if callable(fn):

@@ -1933,6 +1933,10 @@ class HanimePage(QWidget):
         play_shuf.setEnabled(bool(playable))
         play_shuf.clicked.connect(lambda: self._start_downloads_queue(playable, start_index=0, shuffle=True, autoplay=True))
 
+        scan_btn = QPushButton('扫描本地')
+        scan_btn.setObjectName('hanimeBtn')
+        scan_btn.clicked.connect(self._scan_local_downloads)
+
         purge_btn = QPushButton(f'清理失效 ({missing_count})' if missing_count else '清理失效')
         purge_btn.setObjectName('hanimeDangerBtn' if missing_count else 'hanimeBtn')
         purge_btn.clicked.connect(self._purge_missing_downloads)
@@ -1944,7 +1948,7 @@ class HanimePage(QWidget):
         self._scroll_layout.addLayout(
             self._build_grid_hint_bar(
                 f'本地下载（进行中 {len(active_tasks)} · 本地可用 {len(playable)} · 失效 {missing_count}）',
-                [play_seq, play_shuf, purge_btn, open_dir],
+                [play_seq, play_shuf, scan_btn, purge_btn, open_dir],
             )
         )
 
@@ -2116,6 +2120,24 @@ class HanimePage(QWidget):
             self._render_downloads(self._gen)
         else:
             self.context.ui.notify('删除失败', 'error')
+
+    def _scan_local_downloads(self) -> None:
+        fn = getattr(self.context.tasks, 'scan_local_downloads', None)
+        if not callable(fn):
+            self.context.ui.notify('当前宿主不支持扫描本地视频', 'error')
+            return
+        prefs = self._load_prefs()
+        base = str(prefs.get('download_subfolder') or DEFAULT_SUBFOLDER).lstrip('.') or DEFAULT_SUBFOLDER
+        cands = [base, f'.{base}']
+        for c in self.library.collections():
+            sub_raw = clean_subfolder(c.subfolder).lstrip('.') if c.subfolder else ''
+            if sub_raw:
+                for x in (sub_raw, f'.{sub_raw}'):
+                    if x not in cands:
+                        cands.append(x)
+        res = fn(cands, platform='Hanime')
+        self.context.ui.notify(str((res or {}).get('message') or '扫描完成'), 'ok' if (res or {}).get('ok') else 'error')
+        self._render_downloads(self._gen)
 
     def _purge_missing_downloads(self) -> None:
         fn = getattr(self.context.tasks, 'purge_missing_downloads', None)

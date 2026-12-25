@@ -77,7 +77,12 @@ class MobileSourceEndToEndTest(unittest.TestCase):
         group_ops: list[tuple[str, str, str, str, bool]] = []
         moved_files: list[tuple[str, str]] = []
         exported_files: list[tuple[str, str]] = []
-        existing_uris: set[str] = {'content://media/external/downloads/1001', 'file:///app/Movies/hanime/合集/1001.mp4'}
+        existing_uris: set[str] = {
+            'content://media/external/downloads/1001',
+            'file:///app/Movies/hanime/合集/1001.mp4',
+            'file:///app/Movies/hanime/scanned_extra.mp4',
+        }
+        scanned_subs: list[list[str]] = []
         native = types.SimpleNamespace(
             capture_site=fake_capture,
             web_fetch=fake_web_fetch,
@@ -114,10 +119,19 @@ class MobileSourceEndToEndTest(unittest.TestCase):
                 exported_files.append((uri, name))
                 or json.dumps({'ok': True, 'uri': 'content://downloads/1001', 'message': '已导出'})
             ),
+            scan_local_videos=lambda pid, subs_json: (
+                scanned_subs.append(json.loads(subs_json))
+                or json.dumps([
+                    {'uri': 'file:///app/Movies/hanime/scanned_extra.mp4', 'name': 'scanned_extra.mp4',
+                     'title': '掃描發現影片', 'size': 4096, 'mtime': 1700000000, 'group': ''},
+                ])
+            ),
         )
 
-        data_dir = self.tmp / 'appdata'
-        self.mb.init(data_dir, native, platform='android')
+        # 使用真实 Android 目录层级：files_dir/history.db 与 files_dir/VideoDownloader/plugins
+        files_dir = self.tmp / 'files'
+        data_dir = files_dir / 'VideoDownloader'
+        self.mb.init(data_dir, native, platform='android', history_db=files_dir / 'history.db')
 
         # 1. 安装并启用插件，模拟重启加载
         r_inst = json.loads(self.mb.install_zip_json(str(zip_path)))
@@ -254,9 +268,9 @@ class MobileSourceEndToEndTest(unittest.TestCase):
             'payload': {'download_subfolder': 'hanime', 'per_favorite_subfolder': True, 'private_save': False, 'use_app_private': False},
         })
 
-        # 4.5 模拟宿主 history.db：1 条有效 + 1 条文件已丢失，验证分组管理、移动、导出与一键清理失效记录
+        # 4.5 模拟宿主 Android history.db（位于 files_dir/history.db）：1 条有效 + 1 条文件已丢失，验证扫描、分组管理、移动、导出与清理
         from app import history as host_history
-        hdb = host_history.History(str(data_dir / 'history.db'))
+        hdb = host_history.History(str(files_dir / 'history.db'))
         rec_id = hdb.add_record('hanime:1001', '測試影片 1001', 'Hanime', '作者A',
                                 'https://hanime1.me/watch?v=1001', '1080p', 'content://media/external/downloads/1001', 1024 * 1024 * 50)
         hdb.add_record('hanime:9999', '丢失影片 9999', 'Hanime', '作者B',
@@ -268,6 +282,8 @@ class MobileSourceEndToEndTest(unittest.TestCase):
         self.assertEqual(snap['downloaded_count'], 2)
         self.assertEqual(snap['missing_count'], 1)
         self.assertEqual(len(snap['groups']), 1)
+        rec_card = next(d for d in snap['downloads'] if d['id'] == '1001')
+        self.assertAlmostEqual(rec_card['resume_pos'], 125.0, places=1)
 
         # 一键清理失效记录
         purged_snap = call('download_action', {'action': 'purge_missing'})['data']
@@ -275,13 +291,21 @@ class MobileSourceEndToEndTest(unittest.TestCase):
         self.assertEqual(purged_snap['downloaded_count'], 1)
         self.assertEqual(purged_snap['missing_count'], 0)
 
+        # 扫描本地未登记视频：自动导入 history.db 并出现在 downloads_snapshot 中
+        scanned_snap = call('download_action', {'action': 'scan_local'})['data']
+        self.assertEqual(scanned_snap['downloaded_count'], 2)
+        self.assertIn('@app/hanime', scanned_subs[-1])
+        self.assertIn('.hanime', scanned_subs[-1])
+        self.assertTrue(any(d['title'] == '掃描發現影片' for d in scanned_snap['downloads']))
+
         # 新建分组 + 移动视频到分组 + 导出到公开下载目录
         call('download_action', {'action': 'group_create', 'payload': {'name': '合集'}})
         self.assertIn(('@app/hanime', 'create', '合集', '', False), group_ops)
         mv_snap = call('download_action', {'action': 'move_downloads', 'payload': {'record_ids': [rec_id], 'group': '合集'}})['data']
         self.assertEqual(moved_files[-1], ('content://media/external/downloads/1001', '@app/hanime/合集'))
-        self.assertEqual(mv_snap['downloads'][0]['group'], '合集')
-        self.assertEqual(mv_snap['downloads'][0]['local_uri'], 'file:///app/Movies/hanime/合集/1001.mp4')
+        moved_1001 = next(d for d in mv_snap['downloads'] if d['id'] == '1001')
+        self.assertEqual(moved_1001['group'], '合集')
+        self.assertEqual(moved_1001['local_uri'], 'file:///app/Movies/hanime/合集/1001.mp4')
 
         call('download_action', {'action': 'export_local', 'payload': {'uri': 'file:///app/Movies/hanime/合集/1001.mp4', 'name': '1001'}})
         self.assertEqual(exported_files[-1], ('file:///app/Movies/hanime/合集/1001.mp4', '1001'))
@@ -293,8 +317,8 @@ class MobileSourceEndToEndTest(unittest.TestCase):
 
         # 本地离线队列与任务控制
         q_dl = call('queue_build', {'source': 'downloads', 'mode': 'sequential', 'local_only': True})['data']
-        self.assertEqual([x['id'] for x in q_dl['items']], ['1001'])
-        self.assertEqual(q_dl['items'][0]['local_uri'], 'file:///app/Movies/hanime/合集/1001.mp4')
+        q_1001 = next(x for x in q_dl['items'] if x['id'] == '1001')
+        self.assertEqual(q_1001['local_uri'], 'file:///app/Movies/hanime/合集/1001.mp4')
 
         call('download_action', {'action': 'task_pause', 'payload': {'task_id': '99'}})
         self.assertIn(('hanime', '99', 'pause'), task_actions)
@@ -309,7 +333,7 @@ class MobileSourceEndToEndTest(unittest.TestCase):
         # 删除记录连同本地文件
         call('download_action', {'action': 'delete_downloads', 'payload': {'record_ids': [rec_id], 'delete_file': True}})
         self.assertIn('file:///app/Movies/hanime/合集/1001.mp4', deleted_files)
-        self.assertEqual(call('downloads_snapshot')['data']['downloaded_count'], 0)
+        self.assertEqual(call('downloads_snapshot')['data']['downloaded_count'], 1)
 
         # 5. 验证 yt-dlp HanimeIE 提取器在移动端也能直接工作并返回 vd_subfolder
         from app import core
