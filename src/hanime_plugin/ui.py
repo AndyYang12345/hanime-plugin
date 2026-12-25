@@ -1937,6 +1937,10 @@ class HanimePage(QWidget):
         scan_btn.setObjectName('hanimeBtn')
         scan_btn.clicked.connect(self._scan_local_downloads)
 
+        add_scan_btn = QPushButton('+ 扫描目录')
+        add_scan_btn.setObjectName('hanimeBtn')
+        add_scan_btn.clicked.connect(self._add_scan_dir_desktop)
+
         purge_btn = QPushButton(f'清理失效 ({missing_count})' if missing_count else '清理失效')
         purge_btn.setObjectName('hanimeDangerBtn' if missing_count else 'hanimeBtn')
         purge_btn.clicked.connect(self._purge_missing_downloads)
@@ -1948,7 +1952,7 @@ class HanimePage(QWidget):
         self._scroll_layout.addLayout(
             self._build_grid_hint_bar(
                 f'本地下载（进行中 {len(active_tasks)} · 本地可用 {len(playable)} · 失效 {missing_count}）',
-                [play_seq, play_shuf, scan_btn, purge_btn, open_dir],
+                [play_seq, play_shuf, scan_btn, add_scan_btn, purge_btn, open_dir],
             )
         )
 
@@ -1993,17 +1997,18 @@ class HanimePage(QWidget):
         gl.addWidget(pills_wrap, 1)
         self._scroll_layout.addWidget(grp_panel)
 
-        # 进行中的下载任务面板
-        if tasks:
+        # 进行中的下载任务面板（已完成的任务直接归入下方本地已下载，不再留在队列挤占空间）
+        visible_tasks = [t for t in tasks if str(t.get('status') or '') not in ('done', '已完成')]
+        if visible_tasks:
             q_panel = QFrame()
             q_panel.setObjectName('hanimePanel')
             ql = QVBoxLayout(q_panel)
             ql.setContentsMargins(16, 12, 16, 12)
             ql.setSpacing(8)
-            qt = QLabel(f'下载队列（{len(tasks)}）')
+            qt = QLabel(f'下载队列（{len(visible_tasks)}）')
             qt.setObjectName('hanimeSectionTitle')
             ql.addWidget(qt)
-            for t in tasks:
+            for t in visible_tasks:
                 row = QHBoxLayout()
                 row.setSpacing(10)
                 info_col = QVBoxLayout()
@@ -2121,6 +2126,18 @@ class HanimePage(QWidget):
         else:
             self.context.ui.notify('删除失败', 'error')
 
+    def _add_scan_dir_desktop(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, '选择要扫描的本地视频目录')
+        if not chosen or not os.path.isdir(chosen):
+            return
+        prefs = self._load_prefs()
+        extras = [str(x) for x in (prefs.get('extra_scan_dirs') or ()) if isinstance(x, str) and x.strip()]
+        if chosen not in extras:
+            extras.append(chosen)
+            prefs['extra_scan_dirs'] = extras
+            self._save_prefs(prefs)
+        self._scan_local_downloads()
+
     def _scan_local_downloads(self) -> None:
         fn = getattr(self.context.tasks, 'scan_local_downloads', None)
         if not callable(fn):
@@ -2128,13 +2145,17 @@ class HanimePage(QWidget):
             return
         prefs = self._load_prefs()
         base = str(prefs.get('download_subfolder') or DEFAULT_SUBFOLDER).lstrip('.') or DEFAULT_SUBFOLDER
-        cands = [base, f'.{base}']
+        cands = [base, f'.{base}', f'_.{base}']
         for c in self.library.collections():
             sub_raw = clean_subfolder(c.subfolder).lstrip('.') if c.subfolder else ''
             if sub_raw:
-                for x in (sub_raw, f'.{sub_raw}'):
+                for x in (sub_raw, f'.{sub_raw}', f'_.{sub_raw}'):
                     if x not in cands:
                         cands.append(x)
+        for extra_dir in (prefs.get('extra_scan_dirs') or ()):
+            s_dir = str(extra_dir or '').strip()
+            if s_dir and s_dir not in cands:
+                cands.append(s_dir)
         res = fn(cands, platform='Hanime')
         self.context.ui.notify(str((res or {}).get('message') or '扫描完成'), 'ok' if (res or {}).get('ok') else 'error')
         self._render_downloads(self._gen)

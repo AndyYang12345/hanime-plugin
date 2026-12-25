@@ -112,7 +112,7 @@ class HanimeMediaSource:
 
     # ------------------------------------------------------------ 本地下载索引
 
-    def _host_downloads(self, limit: int = 400) -> list[dict[str, Any]]:
+    def _host_downloads(self, limit: int = 1000) -> list[dict[str, Any]]:
         fn = getattr(self.context.tasks, 'list_downloads', None)
         if not callable(fn):
             return []
@@ -474,7 +474,7 @@ class HanimeMediaSource:
         groups_fn = getattr(self.context.tasks, 'local_groups', None)
         groups = groups_fn(root_sub) if callable(groups_fn) else []
         known_groups = {str(g.get('name') or '') for g in groups if isinstance(g, dict) and g.get('name')}
-        rows = self._host_downloads(limit=400)
+        rows = self._host_downloads(limit=1000)
         downloads = [self._card_from_download_record(r, base_name=base_name, known_groups=known_groups) for r in rows]
         missing_count = sum(1 for d in downloads if not d.get('exists'))
         active = sum(
@@ -529,13 +529,17 @@ class HanimeMediaSource:
             if callable(fn):
                 prefs = self._load_prefs()
                 base_name = str(prefs.get('download_subfolder') or DEFAULT_SUBFOLDER).lstrip('.') or DEFAULT_SUBFOLDER
-                cands: list[str] = [f'@app/{base_name}', base_name, f'.{base_name}']
+                cands: list[str] = [f'@app/{base_name}', base_name, f'.{base_name}', f'_.{base_name}']
                 for c in self.library.collections():
                     sub_raw = clean_subfolder(c.subfolder).lstrip('.') if c.subfolder else ''
                     if sub_raw:
-                        for x in (f'@app/{sub_raw}', sub_raw, f'.{sub_raw}'):
+                        for x in (f'@app/{sub_raw}', sub_raw, f'.{sub_raw}', f'_.{sub_raw}'):
                             if x not in cands:
                                 cands.append(x)
+                for extra_dir in (prefs.get('extra_scan_dirs') or ()):
+                    s_dir = str(extra_dir or '').strip()
+                    if s_dir and s_dir not in cands:
+                        cands.append(s_dir)
                 res = fn(cands, platform=PLATFORM_NAME)
                 if not isinstance(res, dict) or not res.get('ok'):
                     raise ValueError(str((res or {}).get('message') or '扫描本地视频失败'))
