@@ -974,14 +974,15 @@ class EmbeddedPlayerWidget(QFrame):
             return
         self._loaded = True
         self._audio_checked = False
-        self._status_label.setText('缓冲中…')
+        is_local = bool(source.url and (source.url.startswith(('file://', '/')) or os.path.exists(source.url)))
+        self._status_label.setText('本地加载中…' if is_local else '缓冲中…')
         self._play_btn.setText('▶ 播放' if paused else '⏸ 暂停')
         self._surface.overlay.set_visual_state(show_poster=False, show_play_icon=paused)
         backend.load(
             source.url,
-            user_agent=self._user_agent,
-            referer=self._page_url,
-            proxy=self._proxy,
+            user_agent='' if is_local else self._user_agent,
+            referer='' if is_local else self._page_url,
+            proxy='' if is_local else self._proxy,
             start_sec=start_sec,
             paused=paused,
         )

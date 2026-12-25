@@ -427,11 +427,11 @@ class HanimeUiTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(ctx.tasks.batch_calls[-1][3], 'hanime/精选')
 
-        # 全局私密保存：基准目录前加 .；收藏夹可单独覆盖，自定义目录名同样按私密策略加点
+        # 全局私密保存：保持固定目录名不改名（通过 .nomedia 隐藏），收藏夹自定义目录名同样不加点
         page._private_save = True
         page._download_entire_collection(page.library.get_collection(col.id))
         self.app.processEvents()
-        self.assertEqual(ctx.tasks.batch_calls[-1][3], '.hanime/精选')
+        self.assertEqual(ctx.tasks.batch_calls[-1][3], 'hanime/精选')
 
         col2 = page.library.update_collection_settings(col.id, subfolder='精选v2', private=False)
         page._download_entire_collection(col2)
@@ -441,8 +441,13 @@ class HanimeUiTests(unittest.TestCase):
         col3 = page.library.update_collection_settings(col.id, subfolder='精选v2', private=True)
         page._download_entire_collection(col3)
         self.app.processEvents()
-        self.assertEqual(ctx.tasks.batch_calls[-1][3], '.精选v2')
+        self.assertEqual(ctx.tasks.batch_calls[-1][3], '精选v2')
         page._private_save = False
+
+        # 打开「本地下载」页不报错
+        page.open_downloads(push=True)
+        self.app.processEvents()
+        self.assertEqual(page._current_route.kind, 'downloads')
 
         # 收藏夹随机播放：进入队列播放并播完自动切到另一项
         page._start_collection_queue(col.id, start_index=0, shuffle=True, autoplay=True)

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QSize, Qt
+from PySide6.QtCore import QPoint, QPointF, QRect, QSize, Qt, QTimer
 from PySide6.QtGui import QFont, QIntValidator, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QLayout,
     QLineEdit,
     QMenu,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QStackedWidget,
@@ -36,7 +37,7 @@ from PySide6.QtWidgets import (
 
 from . import anim, parse
 from .client import HanimeClient, HanimeClientError, VerificationRequiredError
-from .download_paths import per_favorite_subfolder, resolve_subfolder
+from .download_paths import effective_private, per_favorite_subfolder, resolve_subfolder
 from .library import (
     DEFAULT_COLLECTION_ID,
     Collection,
@@ -125,6 +126,10 @@ class HanimePage(QWidget):
         self._dl_subfolder = str(prefs.get('download_subfolder') or 'hanime').strip() or 'hanime'
         self._private_save = bool(prefs.get('private_save', False))
         self._collection_subfolder = per_favorite_subfolder(prefs)
+        self._col_local_only = False
+        self._dl_poll_timer = QTimer(self)
+        self._dl_poll_timer.setInterval(2000)
+        self._dl_poll_timer.timeout.connect(self._poll_downloads_if_active)
 
         self._build_ui()
         self._apply_theme()
@@ -143,6 +148,7 @@ class HanimePage(QWidget):
     def closeEvent(self, event) -> None:
         self._closed = True
         self._gen += 1
+        self._dl_poll_timer.stop()
         self._save_current_progress()
         self._player.shutdown()
         self._img_pool.shutdown(wait=False, cancel_futures=True)
@@ -425,6 +431,11 @@ class HanimePage(QWidget):
         self.home_btn.setObjectName('hanimeBtn')
         self.home_btn.clicked.connect(lambda: self.open_home(push=True))
         tl.addWidget(self.home_btn)
+
+        self.downloads_btn = QPushButton('本地下载')
+        self.downloads_btn.setObjectName('hanimeBtn')
+        self.downloads_btn.clicked.connect(lambda: self.open_downloads(push=True))
+        tl.addWidget(self.downloads_btn)
 
         self.watchlist_btn = QPushButton('观看列表')
         self.watchlist_btn.setObjectName('hanimeBtn')
@@ -825,6 +836,17 @@ class HanimePage(QWidget):
         collection: Collection | None = None,
     ) -> int:
         sub = self._resolve_download_subfolder(collection)
+        prefs = {
+            'separate_download_dir': self._separate_dl_dir,
+            'download_subfolder': self._dl_subfolder,
+            'private_save': self._private_save,
+            'per_favorite_subfolder': self._collection_subfolder,
+        }
+        if effective_private(prefs, collection) and callable(getattr(self.context.tasks, 'ensure_nomedia', None)):
+            try:
+                self.context.tasks.ensure_nomedia(sub or '', True)
+            except Exception:  # noqa: BLE001
+                pass
         if hasattr(self.context.tasks, 'add_urls'):
             try:
                 return int(
@@ -915,6 +937,7 @@ class HanimePage(QWidget):
         videos = [c.video for c in cards]
         if not videos:
             return
+        self.library.remember_many(videos)
         sources = self._capture_cards_sources(cards)
         height = self._batch_quality.currentData()
         urls = [v.url for v in videos if v.url]
@@ -939,6 +962,7 @@ class HanimePage(QWidget):
         videos = [c.video for c in cards]
         if not videos:
             return
+        self.library.remember_many(videos)
         sources = self._capture_cards_sources(cards)
         added, skipped = self.library.add_to_watchlist(videos)
         self._refresh_nav_counts()
@@ -989,6 +1013,7 @@ class HanimePage(QWidget):
         videos = [c.video for c in cards]
         if not videos:
             return
+        self.library.remember_many(videos)
         sources = self._capture_cards_sources(cards)
         cols = self.library.collections()
         if len(cols) == 1:
@@ -1153,6 +1178,11 @@ class HanimePage(QWidget):
             use_cache=use_cache,
         )
 
+    def open_downloads(self, *, push: bool = True) -> None:
+        if not self._adult_ok:
+            return
+        self._open_route(_Route('downloads', '', '本地下载'), push=push, use_cache=True)
+
     def open_watchlist(self, *, push: bool = True) -> None:
         if not self._adult_ok:
             return
@@ -1180,8 +1210,12 @@ class HanimePage(QWidget):
     def _open_route(self, route: _Route, *, push: bool, use_cache: bool) -> None:
         self._push_route(route, push=push)
         self._selector.set_selection_mode(False)
+        self._dl_poll_timer.stop()
         gen = self._next_gen()
 
+        if route.kind == 'downloads':
+            self._render_downloads(gen)
+            return
         if route.kind == 'watchlist':
             self._render_watchlist(gen)
             return
@@ -1211,12 +1245,27 @@ class HanimePage(QWidget):
                 else:
                     raise HanimeClientError('未知页面类型')
             except VerificationRequiredError as e:
+                if route.kind == 'detail':
+                    offline = self._offline_detail_for(route.target)
+                    if offline is not None:
+                        self._ui_call(gen, lambda d=offline, r=route: self._render_detail(d, r, gen))
+                        return
                 self._ui_call(gen, lambda msg=str(e): self._show_verify_view(msg))
                 return
             except (HanimeClientError, parse.ParseError) as e:
+                if route.kind == 'detail':
+                    offline = self._offline_detail_for(route.target)
+                    if offline is not None:
+                        self._ui_call(gen, lambda d=offline, r=route: self._render_detail(d, r, gen))
+                        return
                 self._ui_call(gen, lambda msg=str(e): self._show_error_view(msg))
                 return
             except Exception as e:  # noqa: BLE001
+                if route.kind == 'detail':
+                    offline = self._offline_detail_for(route.target)
+                    if offline is not None:
+                        self._ui_call(gen, lambda d=offline, r=route: self._render_detail(d, r, gen))
+                        return
                 self._ui_call(gen, lambda msg=f'未知错误：{e}': self._show_error_view(msg))
                 return
 
@@ -1746,6 +1795,259 @@ class HanimePage(QWidget):
 
     # ------------------------------------------------------------ 观看列表视图
 
+    # ------------------------------------------------------------ 本地下载库与队列（驻内小应用）
+
+    def _host_downloads(self) -> list[dict[str, Any]]:
+        fn = getattr(self.context.tasks, 'list_downloads', None)
+        if not callable(fn):
+            return []
+        try:
+            rows = fn(platform='Hanime', limit=400)
+            return list(rows) if isinstance(rows, list) else []
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _host_downloads_index(self) -> dict[str, dict[str, Any]]:
+        idx: dict[str, dict[str, Any]] = {}
+        for r in self._host_downloads():
+            if not r.get('exists') or not r.get('filepath'):
+                continue
+            url = str(r.get('url') or '')
+            vid = parse.extract_video_id(url)
+            key = vid or url
+            if key and key not in idx:
+                idx[key] = r
+        return idx
+
+    def _local_download_for(self, url_or_id: str) -> dict[str, Any] | None:
+        idx = self._host_downloads_index()
+        vid = parse.extract_video_id(url_or_id) if '://' in url_or_id else url_or_id.strip()
+        return idx.get(vid) or idx.get(url_or_id)
+
+    def _offline_detail_for(self, url_or_id: str) -> parse.HanimeDetail | None:
+        rec = self._local_download_for(url_or_id)
+        if rec is None or not rec.get('filepath'):
+            return None
+        url = str(rec.get('url') or url_or_id)
+        vid = parse.extract_video_id(url) or str(rec.get('id') or '')
+        meta = self.library.get_cached_meta(vid or url)
+        q = str(rec.get('quality') or '')
+        return parse.HanimeDetail(
+            video_id=vid,
+            title=str(rec.get('title') or '') or meta.get('title') or vid,
+            page_url=url or parse.build_watch_url(vid),
+            poster=meta.get('thumbnail', ''),
+            author=meta.get('author', ''),
+            duration=meta.get('duration', ''),
+            sources=(parse.HanimeSource(label=f'本地离线 ({q})' if q else '本地离线', url=str(rec['filepath']), height=9999),),
+        )
+
+    def _poll_downloads_if_active(self) -> None:
+        if self._closed or not self._history or self._history[self._hist_idx].kind != 'downloads':
+            self._dl_poll_timer.stop()
+            return
+        if self._selector.selection_mode():
+            return
+        self._render_downloads(self._gen)
+
+    def _start_downloads_queue(self, records: list[dict[str, Any]], *, start_index: int = 0,
+                               shuffle: bool = False, autoplay: bool = True) -> None:
+        watch_items: list[WatchItem] = []
+        for r in records:
+            if not r.get('exists') or not r.get('filepath'):
+                continue
+            url = str(r.get('url') or '')
+            vid = parse.extract_video_id(url) or f'dl-{r.get("id") or 0}'
+            meta = self.library.get_cached_meta(vid or url)
+            watch_items.append(
+                WatchItem(
+                    video_id=vid,
+                    title=str(r.get('title') or '') or meta.get('title') or vid,
+                    url=url or parse.build_watch_url(vid),
+                    thumbnail=meta.get('thumbnail', ''),
+                    author=meta.get('author', ''),
+                    duration=meta.get('duration', ''),
+                )
+            )
+        if not watch_items:
+            self.context.ui.notify('没有可播放的本地已下载视频', 'info')
+            return
+        first = self._queue.start(
+            watch_items,
+            kind='downloads',
+            source_id='downloads',
+            label='本地下载',
+            start_index=min(start_index, len(watch_items) - 1),
+            shuffle=shuffle,
+        )
+        if first is not None:
+            self.open_detail(first.url, title=first.title, push=True, playlist_mode=True, autoplay=autoplay)
+
+    def _render_downloads(self, gen: int) -> None:
+        self._refresh_status_badge()
+        self._clear_scroll()
+        list_tasks_fn = getattr(self.context.tasks, 'list_tasks', None)
+        tasks = list_tasks_fn(platform='Hanime') if callable(list_tasks_fn) else []
+        records = self._host_downloads()
+        playable = [r for r in records if r.get('exists') and r.get('filepath')]
+
+        active_tasks = [
+            t for t in tasks
+            if str(t.get('status') or '') in ('queued', 'running', 'merging', 'converting', 'saving', 'finishing', '排队中', '下载中', '合并中')
+        ]
+        if active_tasks and not self._dl_poll_timer.isActive():
+            self._dl_poll_timer.start()
+        elif not active_tasks:
+            self._dl_poll_timer.stop()
+
+        play_seq = QPushButton('▶ 顺序播本地')
+        play_seq.setObjectName('hanimePrimaryBtn')
+        play_seq.setEnabled(bool(playable))
+        play_seq.clicked.connect(lambda: self._start_downloads_queue(playable, start_index=0, shuffle=False, autoplay=True))
+
+        play_shuf = QPushButton('🔀 随机播本地')
+        play_shuf.setObjectName('hanimeDarkBtn')
+        play_shuf.setEnabled(bool(playable))
+        play_shuf.clicked.connect(lambda: self._start_downloads_queue(playable, start_index=0, shuffle=True, autoplay=True))
+
+        open_dir = QPushButton('打开下载目录')
+        open_dir.setObjectName('hanimeBtn')
+        open_dir.clicked.connect(self._open_hanime_download_dir)
+
+        self._scroll_layout.addLayout(
+            self._build_grid_hint_bar(
+                f'本地下载（进行中 {len(active_tasks)} · 本地文件 {len(playable)}）',
+                [play_seq, play_shuf, open_dir],
+            )
+        )
+
+        # 进行中的下载任务面板
+        if tasks:
+            q_panel = QFrame()
+            q_panel.setObjectName('hanimePanel')
+            ql = QVBoxLayout(q_panel)
+            ql.setContentsMargins(16, 12, 16, 12)
+            ql.setSpacing(8)
+            qt = QLabel(f'下载队列（{len(tasks)}）')
+            qt.setObjectName('hanimeSectionTitle')
+            ql.addWidget(qt)
+            for t in tasks:
+                row = QHBoxLayout()
+                row.setSpacing(10)
+                info_col = QVBoxLayout()
+                info_col.setSpacing(3)
+                tl = QLabel(str(t.get('title') or t.get('url') or '任务'))
+                tl.setObjectName('hanimeCardTitle')
+                info_col.addWidget(tl)
+                st = str(t.get('status') or '')
+                pct = int(float(t.get('progress') or 0.0) * 100)
+                spd = int(t.get('speed') or 0)
+                spd_txt = f' · {spd / 1048576:.1f} MB/s' if spd > 0 else ''
+                err = str(t.get('error') or '')
+                sub = QLabel(f'{t.get("quality") or ""} · {st} {pct}%{spd_txt}' + (f' · {err}' if err else ''))
+                sub.setObjectName('hanimeMeta')
+                info_col.addWidget(sub)
+                bar = QProgressBar()
+                bar.setRange(0, 100)
+                bar.setValue(max(0, min(100, pct)))
+                bar.setTextVisible(False)
+                bar.setFixedHeight(5)
+                info_col.addWidget(bar)
+                row.addLayout(info_col, 1)
+
+                tid = str(t.get('id') or '')
+                if st in ('downloading', 'running', 'queued', '下载中', '排队中'):
+                    pb = QPushButton('暂停')
+                    pb.setObjectName('hanimeBtn')
+                    pb.clicked.connect(lambda _=False, i=tid: self._do_task_action(i, 'pause'))
+                    row.addWidget(pb)
+                elif st in ('paused', 'failed', 'canceled', 'cancelled', '已暂停', '失败', '已取消'):
+                    rb = QPushButton('继续/重试')
+                    rb.setObjectName('hanimePrimaryBtn')
+                    rb.clicked.connect(lambda _=False, i=tid: self._do_task_action(i, 'resume'))
+                    row.addWidget(rb)
+                cb = QPushButton('取消')
+                cb.setObjectName('hanimeDangerBtn')
+                cb.clicked.connect(lambda _=False, i=tid: self._do_task_action(i, 'cancel'))
+                row.addWidget(cb)
+                ql.addLayout(row)
+            self._scroll_layout.addWidget(q_panel)
+
+        if not records:
+            empty = QLabel('暂无本地已下载记录。批量下载后视频会直接出现在这里，支持离线本地播放、外部播放与归入收藏夹。')
+            empty.setObjectName('hanimeSub')
+            empty.setWordWrap(True)
+            self._scroll_layout.addWidget(empty)
+        else:
+            grid_wrap = QWidget()
+            grid = FlowLayout(grid_wrap, h_spacing=12, v_spacing=12)
+            for idx, rec in enumerate(records):
+                url = str(rec.get('url') or '')
+                vid = parse.extract_video_id(url) or f'dl-{rec.get("id") or idx}'
+                meta = self.library.get_cached_meta(vid or url)
+                fp = str(rec.get('filepath') or '')
+                exists = bool(rec.get('exists') and fp)
+                q = str(rec.get('quality') or '')
+                sz = int(rec.get('size') or 0)
+                sz_txt = f'{sz / 1048576:.1f} MB' if sz > 0 else ''
+                v = parse.HanimeVideo(
+                    title=str(rec.get('title') or '') or meta.get('title') or vid,
+                    url=url or parse.build_watch_url(vid),
+                    thumbnail=meta.get('thumbnail', ''),
+                    duration=meta.get('duration', ''),
+                    author=' · '.join(p for p in (q, sz_txt, '本地可用' if exists else '文件已移走') if p),
+                    video_id=vid,
+                )
+                rid = int(rec.get('id') or 0)
+                card = self._make_card(
+                    v,
+                    gen,
+                    badge_text='本地' if exists else '缺失',
+                    on_open=(
+                        (lambda _vid, recs=playable, r=rec: self._start_downloads_queue(
+                            recs, start_index=recs.index(r) if r in recs else 0, shuffle=False, autoplay=False
+                        ))
+                        if exists else None
+                    ),
+                    extra_menu_actions=[
+                        ('在外部播放器打开', lambda p=fp: self._open_local_file(p, reveal=False)),
+                        ('打开文件所在位置', lambda p=fp: self._open_local_file(p, reveal=True)),
+                        ('仅删除下载记录', lambda i=rid: self._delete_download_record(i, delete_file=False)),
+                        ('删除记录与本地文件', lambda i=rid: self._delete_download_record(i, delete_file=True)),
+                    ],
+                )
+                grid.addWidget(card)
+            self._scroll_layout.addWidget(grid_wrap)
+
+        self._scroll_layout.addStretch(1)
+        self._stack.setCurrentWidget(self._scroll)
+
+    def _do_task_action(self, task_id: str, action: str) -> None:
+        fn = getattr(self.context.tasks, 'task_action', None)
+        if callable(fn):
+            fn(task_id, action)
+        self._render_downloads(self._gen)
+
+    def _open_local_file(self, path: str, *, reveal: bool) -> None:
+        fn = getattr(self.context.tasks, 'open_local', None)
+        if not path or not callable(fn) or not fn(path, reveal=reveal):
+            self.context.ui.notify('本地文件不存在或无法打开', 'error')
+
+    def _delete_download_record(self, record_id: int, *, delete_file: bool) -> None:
+        if delete_file and not self.context.ui.confirm(
+            '删除本地文件',
+            '确定同时删除下载记录和磁盘上的本地视频文件？删除后不可恢复。',
+            ok='删除文件',
+            danger=True,
+        ):
+            return
+        fn = getattr(self.context.tasks, 'delete_download', None)
+        if callable(fn) and fn(record_id, delete_file=delete_file):
+            self.context.ui.notify('已删除本地文件与记录' if delete_file else '已移除下载记录', 'ok')
+            self._render_downloads(self._gen)
+        else:
+            self.context.ui.notify('删除失败', 'error')
+
     def _render_watchlist(self, gen: int) -> None:
         self._refresh_nav_counts()
         self._clear_scroll()
@@ -1915,8 +2217,13 @@ class HanimePage(QWidget):
         tpl.addWidget(pills_wrap)
         self._scroll_layout.addWidget(tabs_panel)
 
-        items = list(active.items)
-        play_btn = QPushButton('▶ 顺序播放')
+        local_idx = self._host_downloads_index()
+        all_items = list(active.items)
+        items = [
+            it for it in all_items
+            if (not self._col_local_only) or (it.video_id in local_idx or it.url in local_idx)
+        ]
+        play_btn = QPushButton('▶ 离线连播' if self._col_local_only else '▶ 顺序播放')
         play_btn.setObjectName('hanimePrimaryBtn')
         play_btn.setEnabled(bool(items))
         play_btn.clicked.connect(lambda: self._start_collection_queue(active.id, start_index=0, shuffle=False, autoplay=True))
@@ -1926,26 +2233,38 @@ class HanimePage(QWidget):
         shuffle_btn.setEnabled(bool(items))
         shuffle_btn.clicked.connect(lambda: self._start_collection_queue(active.id, start_index=0, shuffle=True, autoplay=True))
 
+        local_only_btn = QPushButton('仅看本地')
+        local_only_btn.setObjectName('hanimePrimaryBtn' if self._col_local_only else 'hanimeBtn')
+        local_only_btn.setCheckable(True)
+        local_only_btn.setChecked(self._col_local_only)
+
+        def _toggle_col_local(checked: bool) -> None:
+            self._col_local_only = checked
+            self._render_collections(self._gen)
+
+        local_only_btn.toggled.connect(_toggle_col_local)
+
         dl_all_btn = QPushButton('下载本收藏夹')
         dl_all_btn.setObjectName('hanimeBtn')
-        dl_all_btn.setEnabled(bool(items))
+        dl_all_btn.setEnabled(bool(all_items))
         dl_all_btn.clicked.connect(lambda: self._download_entire_collection(active))
 
         clear_btn = QPushButton('清空内容')
         clear_btn.setObjectName('hanimeDangerBtn')
-        clear_btn.setEnabled(bool(items))
+        clear_btn.setEnabled(bool(all_items))
         clear_btn.clicked.connect(lambda: self._clear_active_collection(active))
 
         self._scroll_layout.addLayout(
             self._build_grid_hint_bar(
                 f'{active.name}（{len(items)}）',
-                [play_btn, shuffle_btn, dl_all_btn, clear_btn],
+                [play_btn, shuffle_btn, local_only_btn, dl_all_btn, clear_btn],
             )
         )
 
         if not items:
             empty = QLabel(
-                f'收藏夹「{active.name}」还是空的。可在首页/搜索/历史页拖拽框选点击「批量收藏…」，'
+                f'收藏夹「{active.name}」还没有本地已下载视频。' if self._col_local_only else
+                f'收藏夹「{active.name}」还是空的。可在首页/搜索/历史/本地下载页拖拽框选点击「批量收藏…」，'
                 '或在卡片右键菜单 / 详情页中收藏视频到此收藏夹。'
             )
             empty.setObjectName('hanimeSub')
@@ -1957,10 +2276,11 @@ class HanimePage(QWidget):
             total = len(items)
             for idx, item in enumerate(items):
                 v = item.to_video()
+                is_dl = item.video_id in local_idx or item.url in local_idx
                 card = self._make_card(
                     v,
                     gen,
-                    badge_text=f'#{idx + 1}',
+                    badge_text=f'本地 · #{idx + 1}' if is_dl else f'#{idx + 1}',
                     on_open=lambda _vid, cid=active.id, i=idx: self._start_collection_queue(
                         cid, start_index=i, shuffle=False, autoplay=False
                     ),
@@ -2164,7 +2484,7 @@ class HanimePage(QWidget):
         col_sub_chk.setChecked(self._collection_subfolder)
         dl_lay.addWidget(col_sub_chk)
 
-        priv_chk = QCheckBox('私密保存：目录名前加 .（隐藏目录，如 .hanime；单个收藏夹可在「收藏夹 → 目录设置」里单独覆盖）')
+        priv_chk = QCheckBox('私密模式：在固定下载子目录内写入 .nomedia 隐藏标记（不再更改目录名，已下载文件不失联）')
         priv_chk.setChecked(self._private_save)
         dl_lay.addWidget(priv_chk)
 
@@ -2180,7 +2500,7 @@ class HanimePage(QWidget):
 
         def _save_dl_settings() -> None:
             self._separate_dl_dir = sep_chk.isChecked()
-            clean_sub = sub_input.text().strip().replace('\\', '/').strip('/') or 'hanime'
+            clean_sub = sub_input.text().strip().replace('\\', '/').strip('/').lstrip('.') or 'hanime'
             self._dl_subfolder = clean_sub
             self._collection_subfolder = col_sub_chk.isChecked()
             self._private_save = priv_chk.isChecked()
@@ -2193,7 +2513,13 @@ class HanimePage(QWidget):
             )
             sub_input.setText(self._dl_subfolder)
             path_lbl.setText(f'当前存储路径：{self._target_download_path() or "（跟随宿主下载目录）"}')
-            self.context.ui.notify('下载目录设置已保存', 'ok')
+            msg = '下载目录设置已保存'
+            fn = getattr(self.context.tasks, 'ensure_nomedia', None)
+            if callable(fn):
+                res = fn(self._resolve_download_subfolder() or '', self._private_save)
+                if isinstance(res, dict) and res.get('message'):
+                    msg = str(res['message'])
+            self.context.ui.notify(msg, 'ok')
 
         save_dl_btn.clicked.connect(_save_dl_settings)
         btn_row.addWidget(save_dl_btn)
@@ -2410,6 +2736,9 @@ class HanimePage(QWidget):
         self._refresh_status_badge()
         self._clear_scroll()
         self._current_detail = detail
+        self.library.remember_video(detail)
+        local_rec = self._local_download_for(detail.page_url)
+        local_fp = str(local_rec.get('filepath') or '') if (local_rec and local_rec.get('exists')) else ''
 
         # 绑定统一播放队列（支持观看列表与任意自定义收藏夹的顺序/随机播放）
         queue_active = False
@@ -2501,8 +2830,13 @@ class HanimePage(QWidget):
             start_sec = prev_hist.position
 
         prefer_q = (prev_hist.quality if prev_hist and prev_hist.quality else '') or self._prefer_quality
+        play_sources = list(detail.sources)
+        if local_fp and not any(s.url == local_fp for s in play_sources):
+            q = str((local_rec or {}).get('quality') or '')
+            play_sources.insert(0, parse.HanimeSource(label=f'本地离线 ({q})' if q else '本地离线', url=local_fp, height=9999))
+            prefer_q = play_sources[0].label
         chosen = self._player.load_video(
-            detail.sources,
+            play_sources,
             page_url=detail.page_url,
             user_agent=self.client.user_agent,
             proxy=self.client.proxy,
@@ -2578,6 +2912,18 @@ class HanimePage(QWidget):
         open_orig.setCursor(Qt.PointingHandCursor)
         open_orig.clicked.connect(lambda _=False, u=detail.page_url: self.context.ui.open_external(u))
         quick_row.addWidget(open_orig)
+        if local_fp:
+            ext_local = QPushButton('外部播放器')
+            ext_local.setObjectName('hanimePrimaryBtn')
+            ext_local.setCursor(Qt.PointingHandCursor)
+            ext_local.clicked.connect(lambda _=False, p=local_fp: self._open_local_file(p, reveal=False))
+            quick_row.addWidget(ext_local)
+
+            reveal_local = QPushButton('定位本地文件')
+            reveal_local.setObjectName('hanimeBtn')
+            reveal_local.setCursor(Qt.PointingHandCursor)
+            reveal_local.clicked.connect(lambda _=False, p=local_fp: self._open_local_file(p, reveal=True))
+            quick_row.addWidget(reveal_local)
         quick_row.addStretch(1)
         right.addLayout(quick_row)
 

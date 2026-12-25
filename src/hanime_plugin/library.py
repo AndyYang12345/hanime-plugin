@@ -18,9 +18,11 @@ from .download_paths import clean_subfolder
 WATCHLIST_FILE = 'watchlist.json'
 HISTORY_FILE = 'history.json'
 COLLECTIONS_FILE = 'collections.json'
+META_CACHE_FILE = 'meta_cache.json'
 DEFAULT_COLLECTION_ID = 'default'
 DEFAULT_COLLECTION_NAME = '默认收藏夹'
 MAX_HISTORY = 200
+MAX_META_CACHE = 600
 
 
 def format_time(seconds: float) -> str:
@@ -304,6 +306,7 @@ class WatchLibrary:
         self._watchlist: list[WatchItem] = []
         self._history: list[HistoryEntry] = []
         self._collections: list[dict[str, Any]] = []
+        self._meta_cache: dict[str, dict[str, str]] = {}
         self._load()
 
     def _load(self) -> None:
@@ -337,6 +340,16 @@ class WatchLibrary:
                 if entry.key not in seen:
                     seen.add(entry.key)
                     self._history.append(entry)
+
+        raw_meta = self._storage.load_json(META_CACHE_FILE, {})
+        if isinstance(raw_meta, dict):
+            self._meta_cache = {
+                str(k): dict(v)
+                for k, v in raw_meta.items()
+                if isinstance(v, dict)
+            }
+        else:
+            self._meta_cache = {}
 
         raw_cols = self._storage.load_json(COLLECTIONS_FILE, None)
         if isinstance(raw_cols, list):
@@ -849,3 +862,59 @@ class WatchLibrary:
             wl_items = [it for r in (data.get('watchlist') or []) if (it := _parse_watch_item(r)) is not None]
             wl_added, _ = self.add_to_watchlist(wl_items)
         return fav_added, wl_added
+
+    # ------------------------------------------------------------ 本地元数据索引（离线展示已下载封面与信息）
+
+    def _save_meta_cache_locked(self) -> None:
+        if len(self._meta_cache) > MAX_META_CACHE:
+            keys = list(self._meta_cache.keys())[-MAX_META_CACHE:]
+            self._meta_cache = {k: self._meta_cache[k] for k in keys}
+        self._storage.save_json(META_CACHE_FILE, self._meta_cache)
+
+    def remember_video(self, item: Any) -> None:
+        """缓存单个视频的展示元数据（封面、作者、时长等），供本地下载库离线展示。"""
+        self.remember_many((item,))
+
+    def remember_many(self, items: Iterable[Any]) -> None:
+        changed = False
+        with self._lock:
+            for item in items or ():
+                try:
+                    f = _normalize_fields(item)
+                except TypeError:
+                    continue
+                key = _video_key(f['video_id'], f['url'])
+                if not key or key in ('id:', 'url:'):
+                    continue
+                prev = self._meta_cache.get(key) or {}
+                merged = {
+                    'video_id': f['video_id'] or prev.get('video_id', ''),
+                    'title': f['title'] or prev.get('title', ''),
+                    'url': f['url'] or prev.get('url', ''),
+                    'thumbnail': f['thumbnail'] or prev.get('thumbnail', ''),
+                    'author': f['author'] or prev.get('author', ''),
+                    'duration': f['duration'] or prev.get('duration', ''),
+                }
+                if merged != prev:
+                    self._meta_cache[key] = merged
+                    changed = True
+            if changed:
+                self._save_meta_cache_locked()
+
+    def get_cached_meta(self, key_or_url: str) -> dict[str, str]:
+        """按 video_id 或 URL 查询已知展示元数据（依次查缓存、观看列表、收藏夹、历史）。"""
+        key = _normalize_key(key_or_url)
+        with self._lock:
+            if key in self._meta_cache:
+                return dict(self._meta_cache[key])
+            for it in self._watchlist:
+                if it.key == key:
+                    return _normalize_fields(it)
+            for col in self._collections:
+                for it in col['items']:
+                    if it.key == key:
+                        return _normalize_fields(it)
+            for h in self._history:
+                if h.key == key:
+                    return _normalize_fields(h)
+        return {}

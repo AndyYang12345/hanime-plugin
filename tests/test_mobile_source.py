@@ -71,6 +71,9 @@ class MobileSourceEndToEndTest(unittest.TestCase):
                 return json.dumps({'status': 200, 'url': url, 'text': SEARCH_OLD_HTML})
             return json.dumps({'status': 200, 'url': url, 'text': HOME_HTML})
 
+        nomedia_calls: list[tuple[str, str, bool]] = []
+        task_actions: list[tuple[str, str, str]] = []
+        deleted_files: list[str] = []
         native = types.SimpleNamespace(
             capture_site=fake_capture,
             web_fetch=fake_web_fetch,
@@ -81,6 +84,19 @@ class MobileSourceEndToEndTest(unittest.TestCase):
             download_dir=lambda: '下载/链接解析下载器',
             notify=lambda pid, text, kind: None,
             open_external=lambda pid, url: None,
+            ensure_nomedia=lambda pid, sub, hide: (
+                nomedia_calls.append((pid, sub, bool(hide)))
+                or json.dumps({'ok': True, 'mode': 'saf', 'message': f'nomedia:{sub}:{hide}'})
+            ),
+            list_tasks=lambda pid, plat: json.dumps([
+                {'id': '99', 'title': '進行中視頻', 'platform': 'Hanime', 'url': 'https://hanime1.me/watch?v=1001',
+                 'quality': '720p', 'status': 'running', 'progress': 0.5, 'speed': 1048576, 'done': 50, 'total': 100,
+                 'stage': '', 'error': '', 'saved_uri': '', 'saved_where': ''},
+            ]),
+            task_action=lambda pid, tid, act: (task_actions.append((pid, tid, act)) or True),
+            check_files=lambda pid, uris_json: json.dumps({u: True for u in json.loads(uris_json)}),
+            delete_file=lambda pid, uri: (deleted_files.append(uri) or True),
+            open_local=lambda pid, uri, mime: True,
         )
 
         data_dir = self.tmp / 'appdata'
@@ -185,12 +201,13 @@ class MobileSourceEndToEndTest(unittest.TestCase):
             'hanime/精选',
         ))
 
-        # 全局私密保存开关 + 收藏夹自定义目录 / 私密覆盖
+        # 全局私密模式（.nomedia，不改变固定目录名）+ 收藏夹自定义目录 + App 私有库兜底
         lib = call('library_action', {
             'action': 'save_settings',
             'payload': {'download_subfolder': 'hanime', 'per_favorite_subfolder': True, 'private_save': True},
         })['data']
         self.assertTrue(lib['settings']['private_save'])
+        self.assertIn(('hanime', 'hanime', True), nomedia_calls)
         lib = call('library_action', {
             'action': 'fav_settings',
             'payload': {'favorite_id': fav_id, 'subfolder': '精选v2', 'private': None},
@@ -198,28 +215,67 @@ class MobileSourceEndToEndTest(unittest.TestCase):
         fav = next(f for f in lib['favorites'] if f['id'] == fav_id)
         self.assertEqual((fav['subfolder'], fav['private']), ('精选v2', None))
         r_dl = call('download', {'items': [v1], 'favorite_id': fav_id})
-        self.assertEqual(submitted_downloads[-1][-1], '.精选v2')
+        self.assertEqual(submitted_downloads[-1][-1], '精选v2')
+        self.assertIn(('hanime', '精选v2', True), nomedia_calls)
 
-        # 收藏夹单独设为「普通」：自定义目录名前不加点
+        # 收藏夹单独设为「普通」：关闭该目录 .nomedia，目录名保持不变
         call('library_action', {'action': 'fav_settings', 'payload': {'favorite_id': fav_id, 'subfolder': '精选v2', 'private': False}})
+        self.assertIn(('hanime', '精选v2', False), nomedia_calls)
         r_dl = call('download', {'items': [v1], 'favorite_id': fav_id})
         self.assertEqual(submitted_downloads[-1][-1], '精选v2')
 
-        # 收藏夹清空自定义目录、覆盖为普通：走全局基准目录但不隐藏
-        call('library_action', {'action': 'fav_settings', 'payload': {'favorite_id': fav_id, 'subfolder': '', 'private': False}})
-        r_dl = call('download', {'items': [v1], 'favorite_id': fav_id})
-        self.assertEqual(submitted_downloads[-1][-1], 'hanime/精选')
-
-        # 跟随全局私密：.hanime/精选
+        # 开启 App 私有库兜底：返回 @app/hanime/精选
+        call('library_action', {
+            'action': 'save_settings',
+            'payload': {'download_subfolder': 'hanime', 'per_favorite_subfolder': True, 'private_save': True, 'use_app_private': True},
+        })
         call('library_action', {'action': 'fav_settings', 'payload': {'favorite_id': fav_id, 'subfolder': '', 'private': None}})
         r_dl = call('download', {'items': [v1], 'favorite_id': fav_id})
-        self.assertEqual(submitted_downloads[-1][-1], '.hanime/精选')
+        self.assertEqual(submitted_downloads[-1][-1], '@app/hanime/精选')
 
         # 恢复普通设置，后面的提取器测试期望 hanime
         call('library_action', {
             'action': 'save_settings',
-            'payload': {'download_subfolder': 'hanime', 'per_favorite_subfolder': True, 'private_save': False},
+            'payload': {'download_subfolder': 'hanime', 'per_favorite_subfolder': True, 'private_save': False, 'use_app_private': False},
         })
+
+        # 4.5 模拟宿主 history.db 已有本地已下载记录：验证 downloads_snapshot、本地优先流、离线播放与队列
+        from app import history as host_history
+        hdb = host_history.History(str(data_dir / 'history.db'))
+        rec_id = hdb.add_record('hanime:1001', '測試影片 1001', 'Hanime', '作者A',
+                                'https://hanime1.me/watch?v=1001', '1080p', 'content://media/external/downloads/1001', 1024 * 1024 * 50)
+        hdb.conn.close()
+
+        snap = call('downloads_snapshot')['data']
+        self.assertEqual(snap['active_count'], 1)
+        self.assertEqual(snap['downloaded_count'], 1)
+        self.assertEqual(snap['downloads'][0]['local_uri'], 'content://media/external/downloads/1001')
+        self.assertEqual(snap['downloads'][0]['record_id'], rec_id)
+
+        # detail 应把本地离线流放在首位
+        d_local = call('detail', {'media_id': '1001'})['data']
+        self.assertTrue(d_local['streams'][0]['is_local'])
+        self.assertEqual(d_local['streams'][0]['url'], 'content://media/external/downloads/1001')
+
+        # 本地离线队列与任务控制
+        q_dl = call('queue_build', {'source': 'downloads', 'mode': 'sequential', 'local_only': True})['data']
+        self.assertEqual([x['id'] for x in q_dl['items']], ['1001'])
+        self.assertEqual(q_dl['items'][0]['local_uri'], 'content://media/external/downloads/1001')
+
+        call('download_action', {'action': 'task_pause', 'payload': {'task_id': '99'}})
+        self.assertIn(('hanime', '99', 'pause'), task_actions)
+
+        # 清除会话后（未验证/离线状态），仍可通过本地文件打开 detail 进行离线播放
+        call('clear_session')
+        d_offline = call('detail', {'media_id': '1001'})['data']
+        self.assertTrue(d_offline['streams'][0]['is_local'])
+        self.assertEqual(d_offline['local_uri'], 'content://media/external/downloads/1001')
+        call('verify')
+
+        # 删除记录连同本地文件
+        call('download_action', {'action': 'delete_downloads', 'payload': {'record_ids': [rec_id], 'delete_file': True}})
+        self.assertIn('content://media/external/downloads/1001', deleted_files)
+        self.assertEqual(call('downloads_snapshot')['data']['downloaded_count'], 0)
 
         # 5. 验证 yt-dlp HanimeIE 提取器在移动端也能直接工作并返回 vd_subfolder
         from app import core

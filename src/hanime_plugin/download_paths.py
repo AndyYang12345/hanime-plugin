@@ -1,10 +1,9 @@
-"""Hanime 下载子目录策略：全局私密开关 + 收藏夹自定义目录 / 私密覆盖。
+"""Hanime 下载子目录策略：固定子目录名 + .nomedia 私密标记 + App 私有库兜底。
 
 规则：
-- 全局 prefs.private_save 打开时，基准子目录名前加 "."（默认 hanime → .hanime），关闭回到 hanime。
-- 收藏夹可以单独覆盖私密设置（collection.private：None 继承全局，True 私密，False 普通）。
-- 收藏夹可以自定义目录名（collection.subfolder），私密时在该目录名前加 "."；
-  不填时沿用「按收藏夹名再分一层子目录」或全局子目录。
+- 目录名保持固定不变（默认 hanime），开启/关闭私密模式不再改名为 .hanime，避免已下载文件因目录迁移失联；
+- 开启私密模式（全局 prefs.private_save 或收藏夹 collection.private）时，由宿主在对应目录内原地写入/移除 .nomedia；
+- 移动端若开启 prefs.use_app_private，则返回 @app/<子目录>，交由宿主保存到 Android/data 应用专属目录（系统图库天生永不扫描）。
 """
 from __future__ import annotations
 
@@ -14,10 +13,14 @@ DEFAULT_SUBFOLDER = 'hanime'
 
 
 def clean_subfolder(raw: Any) -> str:
-    """清洗相对子目录名：保留开头的点（隐藏目录），拒绝 .. 越界、绝对路径和非法字符。"""
+    """清洗相对子目录名：拒绝 .. 越界、绝对路径、@app 前缀篡改和非法字符。"""
     if not isinstance(raw, str):
         return ''
     text = raw.strip().replace('\\', '/')
+    if text == '@app':
+        return ''
+    if text.startswith('@app/'):
+        text = text[5:]
     if not text or text.startswith('/'):
         return ''
     parts: list[str] = []
@@ -28,7 +31,7 @@ def clean_subfolder(raw: Any) -> str:
         if seg == '..' or ':' in seg:
             return ''
         clean = ''.join('_' if ch in '<>:"|?*' or ord(ch) < 32 else ch for ch in seg)
-        clean = clean.strip(' ').rstrip('. ')      # Windows 不允许结尾的点/空格；开头的点保留
+        clean = clean.strip(' ').rstrip('. ')
         if not clean or clean.strip('.') == '':
             return ''
         parts.append(clean[:80])
@@ -52,31 +55,32 @@ def effective_private(prefs: dict[str, Any] | None, collection: Any = None) -> b
     return bool((prefs or {}).get('private_save', False))
 
 
-def _with_privacy(name: str, private: bool) -> str:
+def _strip_leading_dot(name: str) -> str:
     if not name:
         return ''
     first, sep, rest = name.partition('/')
     core = first.lstrip('.')
     if not core:
         return ''
-    if private:
-        core = '.' + core
     return core + (sep + rest if sep else '')
 
 
 def resolve_subfolder(prefs: dict[str, Any] | None, collection: Any = None) -> str:
-    """返回这次下载的相对子目录；'' 表示直接用宿主下载根目录。"""
+    """返回本次下载的相对子目录（固定目录名，不再因私密开关改名）；开启 App 私有库时带 @app/ 前缀。"""
     p = prefs or {}
-    private = effective_private(p, collection)
-    custom = clean_subfolder(getattr(collection, 'subfolder', '') if collection is not None else '')
+    use_app_private = bool(p.get('use_app_private', False))
+    custom = _strip_leading_dot(clean_subfolder(getattr(collection, 'subfolder', '') if collection is not None else ''))
     if custom:
-        return _with_privacy(custom, private)
-    if not bool(p.get('separate_download_dir', True)) and not private:
+        name = custom
+    elif not bool(p.get('separate_download_dir', True)) and not use_app_private:
         return ''
-    base = clean_subfolder(p.get('download_subfolder') or DEFAULT_SUBFOLDER) or DEFAULT_SUBFOLDER
-    name = _with_privacy(base, private)
-    if collection is not None and per_favorite_subfolder(p):
-        col_name = clean_subfolder(getattr(collection, 'name', '') or '')
-        if col_name:
-            name = f'{name}/{col_name}'
+    else:
+        base = _strip_leading_dot(clean_subfolder(p.get('download_subfolder') or DEFAULT_SUBFOLDER)) or DEFAULT_SUBFOLDER
+        name = base
+        if collection is not None and per_favorite_subfolder(p):
+            col_name = _strip_leading_dot(clean_subfolder(getattr(collection, 'name', '') or ''))
+            if col_name:
+                name = f'{name}/{col_name}'
+    if use_app_private:
+        return f'@app/{name}' if name else '@app'
     return name
