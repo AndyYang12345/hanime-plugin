@@ -41,17 +41,31 @@ class HanimeIE(InfoExtractor):
             'Referer': detail.page_url,
         }
         formats: list[dict[str, Any]] = []
+        used_ids: set[str] = set()
         for idx, src in enumerate(detail.sources):
+            is_hls = parse.is_hls_url(src.url)
+            base_fid = f'{src.height}p' if src.height > 0 else f'source-{idx}'
+            if is_hls:
+                base_fid = f'{base_fid}-hls'
+            fid = base_fid
+            n = 2
+            while fid in used_ids:
+                fid = f'{base_fid}-{n}'
+                n += 1
+            used_ids.add(fid)
             fmt: dict[str, Any] = {
-                'format_id': f'{src.height}p' if src.height > 0 else f'source-{idx}',
+                'format_id': fid,
                 'url': src.url,
                 'ext': 'mp4',
                 'http_headers': dict(headers),
             }
+            if is_hls:
+                fmt['protocol'] = 'm3u8_native'
+                fmt['preference'] = -1
             if src.height > 0:
                 fmt['height'] = src.height
             else:
-                fmt['format_note'] = src.label or '默认'
+                fmt['format_note'] = src.label or ('HLS' if is_hls else '默认')
             formats.append(fmt)
 
         if not formats:

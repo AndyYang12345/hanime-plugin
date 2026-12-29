@@ -513,6 +513,51 @@ class ClientAndExtractorTests(unittest.TestCase):
             self.assertEqual([o.format for o in video_opts], ['1080p', '720p', '480p'])
             self.assertFalse(any('无音轨' in o.label for o in video_opts))
 
+    def test_detail_js_source_hls_and_download_page_fallback(self):
+        # 1. 空 <video id="player"> + 内联 JS `const source = '...m3u8?a=1&amp;b=2'`
+        js_watch_html = """<!doctype html><html><head>
+        <meta property="og:image" content="https://cdn.example.com/poster/410082.jpg" />
+        <title>JS 源測試 - H動漫 - Hanime1.me</title></head><body>
+        <h3 id="shareBtn-title">JS 源測試</h3>
+        <video id="player"></video>
+        <script>const source = 'https://cdn.example.com/410082-1080p.m3u8?sig=abc&amp;exp=999';</script>
+        </body></html>"""
+        d_js = parse.parse_detail(js_watch_html, 'https://hanime1.me/watch?v=410082')
+        self.assertEqual(len(d_js.sources), 1)
+        self.assertEqual(d_js.sources[0].height, 1080)
+        self.assertEqual(d_js.sources[0].url, 'https://cdn.example.com/410082-1080p.m3u8?sig=abc&exp=999')
+        self.assertEqual(d_js.poster, 'https://cdn.example.com/poster/410082.jpg')
+
+        # 2. 空 <video id="player"> 且 watch 页无任何源时，客户端自动回退到 /download?v=410080
+        empty_watch_html = """<!doctype html><html><head><title>空播放器 - Hanime1.me</title></head>
+        <body><h3 id="shareBtn-title">空播放器</h3><video id="player"></video></body></html>"""
+        dl_page_html = """<!doctype html><html><head>
+        <meta property="og:image" content="https://cdn.example.com/poster/410080.jpg" />
+        <title>下載 空播放器 - H動漫 - Hanime1.me</title></head><body>
+        <a data-url="https://cdn.example.com/410080-1080p.mp4?k=1&amp;t=2">下載 1080p</a>
+        <a data-url="https://cdn.example.com/410080-720p.mp4?k=1&amp;t=2">下載 720p</a>
+        </body></html>"""
+
+        ctx = FakeContext(capture=self._sample_capture())
+        routes = {
+            'https://hanime1.me/watch?v=410080': FakeResp(200, empty_watch_html),
+            'https://hanime1.me/download?v=410080': FakeResp(200, dl_page_html),
+            'https://hanime1.me/watch?v=410082': FakeResp(200, js_watch_html),
+            'https://hanime1.me/download?v=410082': FakeResp(404, ''),
+        }
+        client = HanimeClient(ctx, session_factory=lambda imp, p: FakeHttpSession(routes, []))
+        client.verify_in_browser()
+
+        ie = HanimeIE(client)
+        info_dl = ie._real_extract('https://hanime1.me/watch?v=410080')
+        self.assertEqual([f['height'] for f in info_dl['formats']], [1080, 720])
+        self.assertEqual(info_dl['formats'][0]['url'], 'https://cdn.example.com/410080-1080p.mp4?k=1&t=2')
+        self.assertNotIn('protocol', info_dl['formats'][0])
+
+        info_hls = ie._real_extract('https://hanime1.me/watch?v=410082')
+        self.assertEqual(info_hls['formats'][0]['protocol'], 'm3u8_native')
+        self.assertEqual(info_hls['formats'][0]['format_id'], '1080p-hls')
+
 
 if __name__ == '__main__':
     unittest.main()

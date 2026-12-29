@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import html as _html
 import re
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urljoin, urlparse, urlsplit, urlunsplit
@@ -549,6 +550,35 @@ def parse_search(html: str, page_url: str = '') -> HanimeSearchPage:
 
 # ---------------------------------------------------------------- 详情解析
 
+_JS_CONST_SOURCE_RE = re.compile(r"""const\s+source\s*=\s*['"]([^'"]+)['"]""", re.I)
+_SCRIPT_SRC_RE = re.compile(
+    r"""(?:source|src)\s*[:=]\s*['"](https?://[^'"]+|//[^'"]+|[^'"]+\.(?:mp4|m3u8)[^'"]*)['"]""",
+    re.I,
+)
+_MEDIA_URL_RE = re.compile(r"""https?://[^"'\s<>]+\.(?:mp4|m3u8)[^"'\s<>]*""", re.I)
+_DATA_URL_RE = re.compile(r"""data-url=["']([^"']+)["']""", re.I)
+_QUALITY_IN_TEXT_RE = re.compile(r'(?<!\d)(2160|1440|1080|720|480|360|240)p?(?!\d)', re.I)
+_IGNORE_MEDIA_HOSTS = ('cdnjs.cloudflare.com', 'cdn.jsdelivr.net')
+
+
+def is_hls_url(url: str) -> bool:
+    """判断地址是否为 HLS（.m3u8）流。"""
+    if not url:
+        return False
+    return urlparse(url.strip()).path.lower().endswith('.m3u8') or '.m3u8' in urlparse(url.strip()).path.lower()
+
+
+def _looks_like_media_url(raw_url: str) -> bool:
+    u = _html.unescape(raw_url or '').strip()
+    if not u:
+        return False
+    low = u.lower()
+    if any(h in low for h in _IGNORE_MEDIA_HOSTS):
+        return False
+    path = urlparse(u).path.lower()
+    return path.endswith('.mp4') or path.endswith('.m3u8')
+
+
 def _parse_height(size_attr: str) -> int | None:
     s = (size_attr or '').strip().lower()
     if s.endswith('p'):
@@ -558,6 +588,130 @@ def _parse_height(size_attr: str) -> int | None:
         if 100 <= val <= 4320:
             return val
     return None
+
+
+def _infer_height(text: str) -> int:
+    m = _QUALITY_IN_TEXT_RE.search(text or '')
+    if m:
+        val = int(m.group(1))
+        if 100 <= val <= 4320:
+            return val
+    return 0
+
+
+def _clean_media_url(raw_url: str) -> str:
+    return _abs_url(_html.unescape(raw_url or '').strip())
+
+
+def merge_sources(*groups: tuple[HanimeSource, ...] | list[HanimeSource]) -> tuple[HanimeSource, ...]:
+    """合并多组视频源：按 URL 去重，优先高清晰度，同清晰度优先直链 MP4（再排 HLS .m3u8）。"""
+    seen_urls: set[str] = set()
+    items: list[HanimeSource] = []
+    for g in groups:
+        for src in g or ():
+            u = _clean_media_url(src.url)
+            if not u or u in seen_urls:
+                continue
+            seen_urls.add(u)
+            h = int(src.height or 0)
+            lbl = src.label or (f'{h}p' if h > 0 else ('HLS' if is_hls_url(u) else '默认'))
+            items.append(HanimeSource(height=h, url=u, label=lbl))
+    items.sort(key=lambda s: (-int(s.height or 0), 1 if is_hls_url(s.url) else 0))
+    return tuple(items)
+
+
+def _extract_fallback_sources(soup: BeautifulSoup, html: str) -> list[HanimeSource]:
+    """从非标准 <video#player> 结构中兜底提取视频源（input 隐藏域 / JS const source / m3u8 / mp4）。"""
+    found: list[HanimeSource] = []
+    seen: set[str] = set()
+
+    def _add(raw_url: str, hint: str = '') -> None:
+        if not _looks_like_media_url(raw_url):
+            return
+        u = _clean_media_url(raw_url)
+        if not u or u in seen:
+            return
+        seen.add(u)
+        h = _parse_height(hint) or _infer_height(hint) or _infer_height(u)
+        lbl = f'{h}p' if h > 0 else ('HLS' if is_hls_url(u) else '默认')
+        found.append(HanimeSource(height=h, url=u, label=lbl))
+
+    # 1. 页面中任意 <source> 或 <input type="hidden" value="...mp4/m3u8">
+    for s in soup.select('video source, source'):
+        _add(s.get('src') or s.get('data-src') or '', s.get('size') or s.get('label') or '')
+    for inp in soup.select('input[value]'):
+        val = inp.get('value') or ''
+        if _looks_like_media_url(val):
+            _add(val, inp.get('id') or inp.get('name') or '')
+
+    # 2. 内联脚本变量：const source = 'https://...m3u8' 等（hanime1 HLS/新视频常用）
+    for m in _JS_CONST_SOURCE_RE.finditer(html):
+        _add(m.group(1))
+    for m in _SCRIPT_SRC_RE.finditer(html):
+        _add(m.group(1))
+    for m in _MEDIA_URL_RE.finditer(html):
+        _add(m.group(0))
+
+    found.sort(key=lambda s: (-int(s.height or 0), 1 if is_hls_url(s.url) else 0))
+    return found
+
+
+def build_download_url(video_id: str) -> str:
+    vid = re.sub(r'\D+', '', str(video_id or ''))
+    return f'{BASE_URL}/download?v={vid}' if vid else ''
+
+
+def parse_download_page(html: str, page_url: str = '') -> HanimeDetail | None:
+    """解析 https://hanime1.me/download?v=<id> 页面里的直接下载源（a[data-url] / a[href] / mp4 / m3u8）。"""
+    if is_challenge_html(html):
+        raise ChallengeError('下载页触发了 Cloudflare 验证')
+    soup = _soup(html)
+    found: list[HanimeSource] = []
+    seen: set[str] = set()
+
+    def _add(raw_url: str, hint: str = '') -> None:
+        if not _looks_like_media_url(raw_url):
+            return
+        u = _clean_media_url(raw_url)
+        if not u or u in seen:
+            return
+        seen.add(u)
+        h = _parse_height(hint) or _infer_height(hint) or _infer_height(u)
+        lbl = f'{h}p' if h > 0 else ('HLS' if is_hls_url(u) else '默认')
+        found.append(HanimeSource(height=h, url=u, label=lbl))
+
+    for a in soup.select('a[data-url]'):
+        hint = a.get_text(' ', strip=True) or (a.parent.get_text(' ', strip=True) if a.parent else '')
+        _add(a.get('data-url') or '', hint)
+    for a in soup.select('a[href]'):
+        href = a.get('href') or ''
+        if _looks_like_media_url(href):
+            _add(href, a.get_text(' ', strip=True))
+    for s in soup.select('video source[src], source[src]'):
+        _add(s.get('src') or '', s.get('size') or '')
+    for m in _DATA_URL_RE.finditer(html):
+        _add(m.group(1))
+    for m in _MEDIA_URL_RE.finditer(html):
+        _add(m.group(0))
+
+    ordered = merge_sources(found)
+    if not ordered:
+        return None
+
+    title_el = soup.select_one('title')
+    raw_title = title_el.get_text(strip=True) if title_el else ''
+    raw_title = re.sub(r'^(?:下載|下载)\s+', '', raw_title.replace('\xa0', ' ')).strip()
+    title = _clean_title(raw_title)
+    og_img = soup.select_one('meta[property="og:image"], meta[name="og:image"]')
+    poster = _abs_url((og_img.get('content') or '').strip()) if og_img else ''
+    vid = extract_video_id(page_url)
+    return HanimeDetail(
+        video_id=vid or 'unknown',
+        title=title or (f'Hanime {vid}' if vid else 'Hanime 视频'),
+        page_url=build_watch_url(vid) if vid else page_url,
+        poster=poster,
+        sources=ordered,
+    )
 
 
 def _is_navigation_element(element) -> bool:
@@ -659,32 +813,40 @@ def parse_detail(html: str, page_url: str) -> HanimeDetail:
 
     # 播放器与视频源
     player = soup.select_one(SEL_PLAYER) or soup.select_one('video')
-    if player is None:
-        raise StructureError('详情页未找到播放器元素（video#player）')
+    poster = _abs_url(player.get('poster') or '') if player is not None else ''
+    if not poster:
+        og_img = soup.select_one('meta[property="og:image"], meta[name="og:image"]')
+        if og_img and (og_img.get('content') or '').strip():
+            poster = _abs_url((og_img.get('content') or '').strip())
 
-    poster = _abs_url(player.get('poster') or '')
     by_height: dict[int, HanimeSource] = {}
     fallback_sources: list[HanimeSource] = []
 
-    for s in player.select('source'):
-        src = _abs_url(s.get('src') or '')
-        if not src:
-            continue
-        height = _parse_height(s.get('size') or '')
-        if height is not None:
-            by_height.setdefault(height, HanimeSource(height=height, url=src))
-        else:
-            fallback_sources.append(HanimeSource(height=0, url=src, label=(s.get('size') or '默认').strip()))
+    if player is not None:
+        for s in player.select('source'):
+            src = _clean_media_url(s.get('src') or s.get('data-src') or '')
+            if not src:
+                continue
+            height = _parse_height(s.get('size') or '')
+            if height is not None:
+                by_height.setdefault(height, HanimeSource(height=height, url=src))
+            else:
+                fallback_sources.append(HanimeSource(height=0, url=src, label=(s.get('size') or '默认').strip()))
 
-    if not by_height and not fallback_sources:
-        direct_src = _abs_url(player.get('src') or '')
-        if direct_src:
-            fallback_sources.append(HanimeSource(height=0, url=direct_src, label='默认'))
+        if not by_height and not fallback_sources:
+            direct_src = _clean_media_url(player.get('src') or player.get('data-src') or '')
+            if direct_src:
+                h = _infer_height(direct_src)
+                fallback_sources.append(HanimeSource(height=h, url=direct_src, label=f'{h}p' if h else '默认'))
 
     ordered = [by_height[h] for h in sorted(by_height.keys(), reverse=True)]
     if not ordered:
         ordered = fallback_sources
     if not ordered:
+        ordered = _extract_fallback_sources(soup, html)
+    if not ordered:
+        if player is None:
+            raise StructureError('详情页未找到播放器元素（video#player）')
         raise StructureError('详情页未找到可用的视频源地址')
 
     tags = _extract_detail_tags(soup)

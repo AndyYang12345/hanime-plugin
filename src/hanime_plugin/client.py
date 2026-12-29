@@ -446,10 +446,54 @@ class HanimeClient:
             if hit:
                 return val
         html = self._fetch_html(canonical, referer=parse.HOME_URL)
+        data: parse.HanimeDetail | None = None
+        watch_err: Exception | None = None
         try:
             data = parse.parse_detail(html, page_url=canonical)
         except parse.ChallengeError as e:
             raise VerificationRequiredError(str(e)) from None
+        except parse.StructureError as e:
+            watch_err = e
+
+        # 若 watch 页没提取到源（站点改用 JS 注入/外链）或仅有 HLS 流，补充抓取 /download?v=<id> 获取直链 MP4
+        need_dl_fallback = (
+            data is None
+            or not data.sources
+            or all(parse.is_hls_url(s.url) for s in data.sources)
+        )
+        if need_dl_fallback and vid:
+            dl_url = parse.build_download_url(vid)
+            try:
+                dl_html = self._fetch_html(dl_url, referer=canonical)
+                dl_detail = parse.parse_download_page(dl_html, page_url=dl_url)
+                if dl_detail is not None and dl_detail.sources:
+                    if data is None:
+                        data = dl_detail
+                    else:
+                        merged = parse.merge_sources(dl_detail.sources, data.sources)
+                        data = parse.HanimeDetail(
+                            video_id=data.video_id,
+                            title=data.title or dl_detail.title,
+                            page_url=data.page_url,
+                            poster=data.poster or dl_detail.poster,
+                            sources=merged,
+                            tags=data.tags,
+                            duration=data.duration,
+                            views=data.views,
+                            likes=data.likes,
+                            author=data.author,
+                        )
+            except VerificationRequiredError:
+                if data is None:
+                    raise
+            except Exception as e:  # noqa: BLE001
+                self.context.log.warning(f'补充读取下载页失败（已忽略）：{sanitize_error(e)}')
+
+        if data is None:
+            if watch_err is not None:
+                raise watch_err
+            raise parse.StructureError('详情页未找到可用的视频源地址')
+
         self._cache_set(key, data, DETAIL_CACHE_TTL)
         return data
 
